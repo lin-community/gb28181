@@ -1,6 +1,6 @@
 [package]
 name = "gb28181"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin GB/T 28181-2016/2022 & GB 35114 video surveillance signaling and media protocol library: Sans-IO SIP core, MD5/SHA-256/SM3 Digest auth with replay guard, MANSCDP XML & 8-byte PTZ codec, GB28181 SDP, RFC 4571 & MPEG-PS over RTP muxer/demuxer, and smart-socket TCP/TLS/TLCP transport."

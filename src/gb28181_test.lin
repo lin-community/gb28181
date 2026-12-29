@@ -731,3 +731,99 @@ fun TestSipUriAndRegistrationExpiryAndMultiPesLargeFrame(t: ^testing.Test) {
 	let overErr = t.AssertErr(framer.Feed([0x08u8, 0x00u8, 0x01u8], rtpDummy))
 	t.Equal(overErr.kind, GbErrorKind.LimitExceeded)
 }
+
+@Test
+fun TestMpeg2Crc32GoldenVectorsAndPsmCorruptionDetection(t: ^testing.Test) {
+	// 1. Standard ISO/IEC 13818-1 Annex A CRC-32/MPEG-2 golden vectors
+	//    (poly=0x04C11DB7, init=0xFFFFFFFF, refin=false, refout=false, xorout=0x00000000).
+	let empty: List[U8] = []
+	t.Equal(Mpeg2Crc32(empty.AsSlice()), 0xFFFFFFFFu32)
+	t.Equal(Mpeg2Crc32(b"123456789"), 0x0376E6E7u32)
+
+	// 2. AppendPsMap emits real MPEG-2 CRC32 (never hardcoded 0u32) with zero full-packet residue.
+	let psmVideoOnly = List[U8].New()
+	AppendPsMap(psmVideoOnly, .H264, false, .G711A)
+	t.Equal(psmVideoOnly.Len(), 20)
+	let crcVideo = t.AssertOk(bytes.ReadU32BeSlice(psmVideoOnly.AsSlice(), 16))
+	t.Assert(crcVideo != 0u32, "PSM CRC32 must not be zero placeholder")
+	t.Equal(Mpeg2Crc32(psmVideoOnly.AsSlice()), 0u32)
+
+	// Video + audio PSM also yields zero full-packet residue.
+	let psmVideoAudio = List[U8].New()
+	AppendPsMap(psmVideoAudio, .H265, true, .G711A)
+	t.Equal(psmVideoAudio.Len(), 24)
+	let crcVA = t.AssertOk(bytes.ReadU32BeSlice(psmVideoAudio.AsSlice(), 20))
+	t.Assert(crcVA != 0u32, "PSM video+audio CRC32 must not be zero placeholder")
+	t.Equal(Mpeg2Crc32(psmVideoAudio.AsSlice()), 0u32)
+
+	// AppendPsMap works even when appended after existing Pack + System headers (offset > 0).
+	let prefixed = List[U8].New()
+	AppendPsPackHeader(prefixed, 90000u64)
+	AppendPsSystemHeader(prefixed)
+	let psmOff = prefixed.Len()
+	AppendPsMap(prefixed, .H265, true, .Aac)
+	t.Equal(Mpeg2Crc32(prefixed.AsSlice()[psmOff..prefixed.Len()]), 0u32)
+
+	// 3. Single-bit corruption at EVERY byte offset in a PSM MUST be rejected by PsDemuxer.
+	//    (When mutating the 2-byte length field at offsets 4..5 upward, feed padding bytes so
+	//    the demuxer has enough bytes to evaluate the frame rather than waiting for more TCP data.)
+	var idx: I64 = 0
+	for idx < psmVideoAudio.Len() {
+		let tampered = List[U8].WithCapacity(psmVideoAudio.Len() + 300)
+		tampered.AppendSlice(psmVideoAudio.AsSlice())
+		tampered.Set(idx, tampered[idx] ^ 0x01u8)
+		if idx == 4 || idx == 5 {
+			var pad: I64 = 0
+			for pad < 300 {
+				tampered.Push(0u8)
+				pad += 1
+			}
+		}
+		var d = PsDemuxer.New()
+		let out = List[ElementaryFrame].New()
+		let err = t.AssertErr(d.FeedPsBytes(tampered.AsSlice(), out))
+		t.Equal(err.kind, GbErrorKind.InvalidPs)
+		// Failed PSM must NOT have mutated streamTypes (H265 must not be registered).
+		t.Equal(d.CodecForStream(PS_SID_VIDEO_BASE), ElementaryCodec.H264)
+		idx += 1
+	}
+
+	// 4. Hardcoded 0u32 CRC on an otherwise valid PSM MUST be rejected.
+	let zeroCrcPsm = List[U8].WithCapacity(psmVideoOnly.Len())
+	zeroCrcPsm.AppendSlice(psmVideoOnly.AsSlice()[0..16])
+	bytes.AppendU32Be(zeroCrcPsm, 0u32)
+	var dZero = PsDemuxer.New()
+	let outZero = List[ElementaryFrame].New()
+	let errZero = t.AssertErr(dZero.FeedPsBytes(zeroCrcPsm.AsSlice(), outZero))
+	t.Equal(errZero.kind, GbErrorKind.InvalidPs)
+
+	// 5. RTP 16-bit sequence number wraparound across 65535 -> 0 -> 1 has 0 sequence gaps.
+	let payload = List[U8].WithCapacity(2600)
+	var pi: I64 = 0
+	for pi < 2600 {
+		payload.Push((pi & 0xFF) as U8)
+		pi += 1
+	}
+	let psWrap = t.AssertOk(MuxElementaryToPs(.H264, .G711A, false, true, true, 180000u64, payload.AsSlice()))
+	let rtpWrap = t.AssertOk(PacketizePsToRtp(psWrap.AsSlice(), 0xCAFEBABEu32, 65534u16, 180000u32, RTP_PT_PS, 800))
+	t.Assert(rtpWrap.Len() >= 4)
+	var dWrap = PsDemuxer.New()
+	dWrap.WithExpectedSsrc(0xCAFEBABEu32)
+	let framesWrap = List[ElementaryFrame].New()
+	var wi: I64 = 0
+	for wi < rtpWrap.Len() {
+		_ = t.AssertOk(dWrap.FeedRtpPacket(rtpWrap[wi].AsSlice(), framesWrap))
+		wi += 1
+	}
+	t.Equal(dWrap.RtpSeqGaps(), 0)
+	t.Equal(framesWrap.Len(), 1)
+	t.Equal(framesWrap[0].data.Len(), 2600)
+
+	// 6. IPv6 bracketed SIP URI boundary test.
+	let ipv6Uri = t.AssertOk(ParseSipUri("<sip:34020000001320000001@[::1]:5062;transport=tcp>"))
+	t.Equal(ipv6Uri.host, "::1")
+	t.Equal(ipv6Uri.port, 5062u16)
+	t.Equal(ipv6Uri.transport, "tcp")
+	let badIpv6 = t.AssertErr(ParseSipUri("sip:dev@[::1"))
+	t.Equal(badIpv6.kind, GbErrorKind.InvalidSip)
+}

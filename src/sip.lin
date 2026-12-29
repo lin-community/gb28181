@@ -177,10 +177,17 @@ pub fun ParseSipUri(raw: String) -> SipUri ! GbError {
 	}
 	var host = hostPort
 	var port: U16 = if scheme == "sips" { 5061u16 } else { 5060u16 }
-	match hostPort.IndexOf(":") {
-		.Some(hpColon) => {
-			host = String.FromBytes(hostPort.Bytes()[0..hpColon])
-			let portStr = String.FromBytes(hostPort.Bytes()[hpColon + 1..hostPort.Len()])
+	if hostPort.Len() > 0 && hostPort.ByteAt(0) == b'[' {
+		let rb = match hostPort.IndexOf("]") {
+			.Some(idx) => idx
+			.None => return .Err(GbError.New(.InvalidSip, "sip: unterminated IPv6 bracket in URI"))
+		}
+		host = String.FromBytes(hostPort.Bytes()[1..rb])
+		if rb + 1 < hostPort.Len() {
+			if hostPort.ByteAt(rb + 1) != b':' {
+				return .Err(GbError.New(.InvalidSip, "sip: invalid trailing characters after IPv6 host"))
+			}
+			let portStr = String.FromBytes(hostPort.Bytes()[rb + 2..hostPort.Len()])
 			match ParseU64Strict(portStr) {
 				.Some(pv) => {
 					if pv == 0u64 || pv > 65535u64 {
@@ -191,7 +198,23 @@ pub fun ParseSipUri(raw: String) -> SipUri ! GbError {
 				.None => return .Err(GbError.New(.InvalidSip, "sip: invalid URI port"))
 			}
 		}
-		.None => {}
+	} else {
+		match hostPort.IndexOf(":") {
+			.Some(hpColon) => {
+				host = String.FromBytes(hostPort.Bytes()[0..hpColon])
+				let portStr = String.FromBytes(hostPort.Bytes()[hpColon + 1..hostPort.Len()])
+				match ParseU64Strict(portStr) {
+					.Some(pv) => {
+						if pv == 0u64 || pv > 65535u64 {
+							return .Err(GbError.New(.InvalidSip, "sip: URI port out of range"))
+						}
+						port = pv as U16
+					}
+					.None => return .Err(GbError.New(.InvalidSip, "sip: invalid URI port"))
+				}
+			}
+			.None => {}
+		}
 	}
 	if host.Len() == 0 {
 		return .Err(GbError.New(.InvalidSip, "sip: URI missing host"))
