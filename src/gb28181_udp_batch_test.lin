@@ -1,0 +1,226 @@
+//! Loopback unit tests for GB/T 28181 batch UDP RTP/MPEG-PS media transport (`GbRtpUdpTransport`).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import rtsp
+import std.net
+import std.testing
+
+fun MakeTestNalPayload(size: I64, seed: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	out.Push(0x00u8)
+	out.Push(0x00u8)
+	out.Push(0x00u8)
+	out.Push(0x01u8)
+	out.Push(0x65u8)
+	var i: I64 = 5
+	for i < size {
+		out.Push((seed as I64 + i * 19 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestGb28181BatchUdpPsMuxDemuxConnectedLoopback(t: ^testing.Test) {
+	let cfg = GbRtpUdpBatchConfig{
+		batchSize: 32
+		maxPacketBytes: 2048
+		readTimeoutMs: 500
+		writeTimeoutMs: 500
+	}
+	var rx = t.AssertOk(GbRtpUdpTransport.BindHostPort("127.0.0.1", 0u16, cfg))
+	defer rx.Close()
+	var tx = t.AssertOk(GbRtpUdpTransport.BindHostPort("127.0.0.1", 0u16, cfg))
+	defer tx.Close()
+
+	let rxAddr = t.AssertOk(rx.LocalAddr())
+	let txAddr = t.AssertOk(tx.LocalAddr())
+	t.AssertOk(tx.Connect(rxAddr))
+	t.AssertOk(rx.Connect(txAddr))
+
+	let ssrc: U32 = 0x28181001u32
+	// Build two MPEG-PS frames (keyframe + P-frame) spanning multiple MTU-split RTP packets
+	let frame1 = MakeTestNalPayload(3600, 0x11u8)
+	let frame2 = MakeTestNalPayload(2400, 0x22u8)
+	let ps1 = t.AssertOk(MuxElementaryToPs(.H264, .G711A, false, true, true, 90000u64, frame1.AsSlice()))
+	let ps2 = t.AssertOk(MuxElementaryToPs(.H264, .G711A, false, true, false, 93600u64, frame2.AsSlice()))
+
+	let rtp1 = t.AssertOk(PacketizePsToRtp(ps1.AsSlice(), ssrc, 100u16, 90000u32, 96u8, 600))
+	let rtp2 = t.AssertOk(PacketizePsToRtp(ps2.AsSlice(), ssrc, (100 + rtp1.Len()) as U16, 93600u32, 96u8, 600))
+	let allRtp = List[List[U8]].WithCapacity(rtp1.Len() + rtp2.Len())
+	var i: I64 = 0
+	for i < rtp1.Len() {
+		allRtp.Push(rtp1[i])
+		i += 1
+	}
+	i = 0
+	for i < rtp2.Len() {
+		allRtp.Push(rtp2[i])
+		i += 1
+	}
+	t.Assert(allRtp.Len() >= 10)
+
+	let sent = t.AssertOk(tx.SendPsRtpBurst(allRtp.AsSlice(), .None))
+	t.Equal(sent, allRtp.Len())
+
+	let demuxer = box PsDemuxer.New()
+	(*demuxer).WithExpectedSsrc(ssrc)
+	let frames = List[ElementaryFrame].New()
+	var totalPkts: I64 = 0
+	for totalPkts < allRtp.Len() {
+		let got = t.AssertOk(rx.RecvConnectedIntoPsDemuxer(demuxer, frames))
+		t.Assert(got >= 1)
+		totalPkts += got
+	}
+	t.AssertOk((*demuxer).Flush(frames))
+	t.Equal(totalPkts, allRtp.Len())
+	t.Equal((*demuxer).RtpSeqGaps(), 0)
+	t.Equal(frames.Len(), 2)
+	t.Equal(frames[0].codec, ElementaryCodec.H264)
+	t.Equal(frames[0].isKeyframe, true)
+	t.Equal(frames[0].data.Len(), frame1.Len())
+	t.Equal(frames[1].data.Len(), frame2.Len())
+	i = 0
+	for i < frame1.Len() {
+		t.Equal(frames[0].data[i], frame1[i])
+		i += 1
+	}
+	i = 0
+	for i < frame2.Len() {
+		t.Equal(frames[1].data[i], frame2[i])
+		i += 1
+	}
+}
+
+@Test
+fun TestGb28181BatchUdpUnconnectedRtpPsAndDemuxLoopback(t: ^testing.Test) {
+	let cfg = GbRtpUdpBatchConfig{
+		batchSize: 16
+		maxPacketBytes: 2048
+		readTimeoutMs: 500
+		writeTimeoutMs: 500
+	}
+	var rx = t.AssertOk(GbRtpUdpTransport.BindHostPort("127.0.0.1", 0u16, cfg))
+	defer rx.Close()
+	var txA = t.AssertOk(GbRtpUdpTransport.BindHostPort("127.0.0.1", 0u16, cfg))
+	defer txA.Close()
+	var txB = t.AssertOk(GbRtpUdpTransport.BindHostPort("127.0.0.1", 0u16, cfg))
+	defer txB.Close()
+
+	let rxAddr = t.AssertOk(rx.LocalAddr())
+	let txAPort = txA.Port()
+	let txBPort = txB.Port()
+
+	// 1. Multi-sender SendRtpPsBatch / RecvRtpPsFromBatch
+	let pktsA = List[RtpPsPacket].WithCapacity(4)
+	let pktsB = List[RtpPsPacket].WithCapacity(4)
+	var i: I64 = 0
+	for i < 4 {
+		let plA = List[U8].WithCapacity(4)
+		plA.Push(0xAAu8)
+		plA.Push(i as U8)
+		pktsA.Push(RtpPsPacket{
+			header: rtsp.RtpHeader.New(96u8, (10 + i) as U16, (1000 + i * 90) as U32, 0x0000000Au32, i == 3)
+			payload: plA
+		})
+		let plB = List[U8].WithCapacity(4)
+		plB.Push(0xBBu8)
+		plB.Push(i as U8)
+		pktsB.Push(RtpPsPacket{
+			header: rtsp.RtpHeader.New(96u8, (20 + i) as U16, (2000 + i * 90) as U32, 0x0000000Bu32, i == 3)
+			payload: plB
+		})
+		i += 1
+	}
+	t.Equal(t.AssertOk(txA.SendRtpPsBatch(pktsA.AsSlice(), .Some(rxAddr))), 4)
+	t.Equal(t.AssertOk(txB.SendRtpPsBatch(pktsB.AsSlice(), .Some(rxAddr))), 4)
+
+	let recvd = List[GbRtpUdpRecvPacket].WithCapacity(8)
+	for recvd.Len() < 8 {
+		let n = t.AssertOk(rx.RecvRtpPsFromBatch(recvd))
+		t.Assert(n >= 1 && n <= 8)
+	}
+	var countA: I64 = 0
+	var countB: I64 = 0
+	i = 0
+	for i < recvd.Len() {
+		let item = recvd[i]
+		if item.from.port == txAPort {
+			t.Equal(item.packet.header.ssrc, 0x0000000Au32)
+			t.Equal(item.packet.payload[0], 0xAAu8)
+			countA += 1
+		} else if item.from.port == txBPort {
+			t.Equal(item.packet.header.ssrc, 0x0000000Bu32)
+			t.Equal(item.packet.payload[0], 0xBBu8)
+			countB += 1
+		} else {
+			t.Fail("unexpected sender port in RecvRtpPsFromBatch")
+		}
+		i += 1
+	}
+	t.Equal(countA, 4)
+	t.Equal(countB, 4)
+
+	// 2. Unconnected RecvIntoPsDemuxer
+	let es = MakeTestNalPayload(1800, 0x77u8)
+	let ps = t.AssertOk(MuxElementaryToPs(.H265, .G711U, false, true, true, 180000u64, es.AsSlice()))
+	let rtpPkts = t.AssertOk(PacketizePsToRtp(ps.AsSlice(), 0x28181002u32, 1u16, 180000u32, 96u8, 500))
+	t.Equal(t.AssertOk(txA.SendPsRtpBurst(rtpPkts.AsSlice(), .Some(rxAddr))), rtpPkts.Len())
+
+	let demuxer = box PsDemuxer.New()
+	(*demuxer).WithExpectedSsrc(0x28181002u32)
+	let frames = List[ElementaryFrame].New()
+	var gotCount: I64 = 0
+	for gotCount < rtpPkts.Len() {
+		let n = t.AssertOk(rx.RecvIntoPsDemuxer(demuxer, frames))
+		t.Assert(n >= 1)
+		gotCount += n
+	}
+	t.AssertOk((*demuxer).Flush(frames))
+	t.Equal(frames.Len(), 1)
+	t.Equal(frames[0].codec, ElementaryCodec.H265)
+	t.Equal(frames[0].data.Len(), es.Len())
+}
+
+@Test
+fun TestGb28181BatchUdpCapabilitiesGsoGroAndTimeout(t: ^testing.Test) {
+	let cfg = GbRtpUdpBatchConfig{
+		batchSize: 8
+		maxPacketBytes: 1500
+		readTimeoutMs: 60
+		writeTimeoutMs: 100
+	}
+	var sock = t.AssertOk(GbRtpUdpTransport.BindHostPort("127.0.0.1", 0u16, cfg))
+	defer sock.Close()
+
+	let caps = t.AssertOk(sock.Capabilities())
+	let expectBatch = BuildTarget.OS == .Linux || BuildTarget.OS == .Android || BuildTarget.OS == .Ohos
+	t.Equal(caps.batchSyscall, expectBatch)
+
+	t.Assert(sock.SetUdpGsoSegmentSize(-1).IsErr())
+	t.Assert(sock.SetUdpGsoSegmentSize(70000).IsErr())
+	if caps.gso {
+		t.AssertOk(sock.SetUdpGsoSegmentSize(1200))
+		t.Equal(t.AssertOk(sock.UdpGsoSegmentSize()), 1200)
+		t.AssertOk(sock.SetUdpGsoSegmentSize(0))
+		t.Equal(t.AssertOk(sock.UdpGsoSegmentSize()), 0)
+	} else {
+		t.Assert(sock.SetUdpGsoSegmentSize(1200).IsErr())
+	}
+	if caps.gro {
+		t.AssertOk(sock.SetUdpGro(true))
+		t.Equal(t.AssertOk(sock.UdpGro()), true)
+		t.AssertOk(sock.SetUdpGro(false))
+		t.Equal(t.AssertOk(sock.UdpGro()), false)
+	} else {
+		t.Assert(sock.SetUdpGro(true).IsErr())
+	}
+
+	// Empty send returns 0; empty receive times out cleanly returning 0
+	let emptyBurst: List[List[U8]] = []
+	t.Equal(t.AssertOk(sock.SendPsRtpBurst(emptyBurst.AsSlice(), .None)), 0)
+	let out: List[GbRtpUdpRecvPacket] = []
+	t.Equal(t.AssertOk(sock.RecvRtpPsFromBatch(out)), 0)
+	t.Equal(out.Len(), 0)
+}
