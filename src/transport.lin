@@ -1,0 +1,380 @@
+//! Target-gated (`BuildTarget.HAS_NET`) `smart-socket` transport adapters for GB/T 28181 SIP/TCP
+//! and RFC 4571 RTP-over-TCP, with pluggable `tls` (TLS 1.3) and `tlcp` (GM/T 0024 TLCP 1.1) hooks.
+
+@file:When(BuildTarget.HAS_NET)
+
+import bytes
+import smart_socket
+import std.net
+import std.time
+import tlcp
+import tls
+
+fun MapGbErrToSocket(e: GbError) -> smart_socket.SocketError {
+	match e.kind {
+		.LimitExceeded => smart_socket.SocketError.New(.LimitExceeded, e.ToString())
+		_ => smart_socket.SocketError.New(.Protocol, e.ToString())
+	}
+}
+
+/// Returns a `smart-socket` `Protocol[SipMessage]` framing SIP requests and responses over TCP.
+///
+/// Uses `smart_socket.ReadBuffer` zero-copy slices with `TryParseSipFrame` to handle TCP
+/// fragmentation, sticky/coalesced frames, and strict header/body limits.
+pub fun SipTcpProtocol(limits: SipLimits) -> smart_socket.Protocol[SipMessage] {
+	smart_socket.Protocol[SipMessage]{
+		decode: (var buf) => {
+			if buf.ReadableLen() == 0 {
+				return .Ok(.None)
+			}
+			match TryParseSipFrame(buf.ReadableSlice(), limits) {
+				.Ok(.Incomplete) => .Ok(.None)
+				.Ok(.Complete(msg, consumed)) => {
+					buf.Consume(consumed)
+					.Ok(.Some(msg))
+				}
+				.Err(e) => .Err(MapGbErrToSocket(e))
+			}
+		}
+		encode: (msg, var out) => {
+			let wire = match msg {
+				.Request(r) => match EncodeSipRequestWithLimits(r, limits) {
+					.Ok(bs) => bs
+					.Err(e) => return .Err(MapGbErrToSocket(e))
+				}
+				.Response(r) => match EncodeSipResponseWithLimits(r, limits) {
+					.Ok(bs) => bs
+					.Err(e) => return .Err(MapGbErrToSocket(e))
+				}
+			}
+			out.AppendSlice(wire.AsSlice())
+			.Ok(.())
+		}
+	}
+}
+
+/// Returns a `smart-socket` `Protocol[RtpPsPacket]` framing RFC 4571 RTP-over-TCP MPEG-PS packets.
+///
+/// Uses `ReadBuffer.PeekLengthField(2, false, maxPacketBytes)` for zero-copy length probing
+/// and `DecodeRtpPsPacket` (`rtsp.ParseRtpPacket`) for RFC 3550 validation.
+pub fun RtpTcpProtocol(maxPacketBytes: I64) -> smart_socket.Protocol[RtpPsPacket] {
+	let cap = if maxPacketBytes > 0 && maxPacketBytes <= MAX_RFC4571_PACKET_BYTES {
+		maxPacketBytes
+	} else {
+		MAX_RFC4571_PACKET_BYTES
+	}
+	smart_socket.Protocol[RtpPsPacket]{
+		decode: (var buf) => {
+			let probed = try buf.PeekLengthField(2, false, cap)
+			match probed {
+				.None => .Ok(.None)
+				.Some(pair) => {
+					let .(bodyOff, totalLen) = pair
+					if totalLen <= bodyOff {
+						return .Err(smart_socket.SocketError.New(.Protocol, "rfc4571: zero-length RTP frame"))
+					}
+					let rawRtp = buf.PeekSlice(bodyOff, totalLen)
+					let pkt = match DecodeRtpPsPacket(rawRtp) {
+						.Ok(p) => p
+						.Err(e) => return .Err(MapGbErrToSocket(e))
+					}
+					buf.Consume(totalLen)
+					.Ok(.Some(pkt))
+				}
+			}
+		}
+		encode: (pkt, var out) => {
+			let wire = match EncodeRtpPsPacket(pkt) {
+				.Ok(bs) => bs
+				.Err(e) => return .Err(MapGbErrToSocket(e))
+			}
+			if wire.Len() == 0 || wire.Len() > cap {
+				return .Err(smart_socket.SocketError.New(.LimitExceeded, "rfc4571: RTP packet exceeds maxPacketBytes"))
+			}
+			bytes.AppendU16Be(out, wire.Len() as U16)
+			out.AppendSlice(wire.AsSlice())
+			.Ok(.())
+		}
+	}
+}
+
+/// Optional server-side transport security mode for `GbSipTcpServer` / `GbRtpTcpReceiver`.
+pub enum ServerTransportSecurity {
+	Plain
+	Tls13(tls.TlsServerConfig)
+	Tlcp11(tlcp.TlcpServerConfig)
+}
+
+/// Optional client-side transport security mode for SIP/RTP TCP connections.
+pub enum ClientTransportSecurity {
+	Plain
+	Tls13(tls.TlsClientConfig)
+	Tlcp11(tlcp.TlcpClientConfig)
+}
+
+/// Wraps an established `tls.TlsStream` into a `smart_socket.CustomTransport`.
+pub fun WrapTlsCustomTransport(stream: tls.TlsStream) -> smart_socket.CustomTransport {
+	let boxStream = box stream
+	smart_socket.CustomTransport{
+		readInto: (dst, maxBytes) => {
+			match (*boxStream).Read(maxBytes) {
+				.Ok(chunk) => {
+					if chunk.Len() > 0 {
+						dst.AppendSlice(chunk.AsSlice())
+					}
+					.Ok(chunk.Len())
+				}
+				.Err(msg) => {
+					if msg.Contains("TimedOut") || msg.Contains("WouldBlock") || msg.Contains("timed out") {
+						.Err(smart_socket.SocketError.New(.Timeout, msg))
+					} else {
+						.Err(smart_socket.SocketError.New(.Tls, msg))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			let copy = List[U8].WithCapacity(data.Len())
+			if data.Len() > 0 {
+				copy.AppendSlice(data)
+			}
+			match (*boxStream).WriteAll(copy) {
+				.Ok(_) => .Ok(.())
+				.Err(msg) => .Err(smart_socket.SocketError.New(.Tls, msg))
+			}
+		}
+		setReadTimeoutMs: (ms) => { (*boxStream).SetReadTimeout(time.Duration.FromMillis(ms)) }
+		close: () => { (*boxStream).Close() }
+	}
+}
+
+/// Wraps an established `tlcp.TlcpStream` into a `smart_socket.CustomTransport`.
+pub fun WrapTlcpCustomTransport(stream: tlcp.TlcpStream) -> smart_socket.CustomTransport {
+	let boxStream = box stream
+	smart_socket.CustomTransport{
+		readInto: (dst, maxBytes) => {
+			match (*boxStream).Read(maxBytes) {
+				.Ok(chunk) => {
+					if chunk.Len() > 0 {
+						dst.AppendSlice(chunk.AsSlice())
+					}
+					.Ok(chunk.Len())
+				}
+				.Err(e) => {
+					if e.kind == .Timeout {
+						.Err(smart_socket.SocketError.New(.Timeout, e.ToString()))
+					} else {
+						.Err(smart_socket.SocketError.New(.Tls, e.ToString()))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			match (*boxStream).WriteAll(data) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(smart_socket.SocketError.New(.Tls, e.ToString()))
+			}
+		}
+		setReadTimeoutMs: (ms) => { (*boxStream).SetReadTimeout(time.Duration.FromMillis(ms)) }
+		close: () => { (*boxStream).Close() }
+	}
+}
+
+/// Applies `ServerTransportSecurity` (Plain / TLS 1.3 / TLCP 1.1) onto a `smart_socket.QuickServer[T]`.
+pub fun ConfigureServerSecurity[T](
+	srv: smart_socket.QuickServer[T],
+	security: ServerTransportSecurity,
+) -> smart_socket.QuickServer[T] {
+	match security {
+		.Plain => srv
+		.Tls13(cfg) => srv.WithTransportAdapter { tcp =>
+			match tls.TlsServer.Accept(tcp, cfg) {
+				.Ok(ts) => .Ok(WrapTlsCustomTransport(ts))
+				.Err(msg) => .Err(smart_socket.SocketError.New(.Tls, msg))
+			}
+		}
+		.Tlcp11(cfg) => srv.WithTransportAdapter { tcp =>
+			match tlcp.TlcpServer.Accept(tcp, cfg) {
+				.Ok(ts) => .Ok(WrapTlcpCustomTransport(ts))
+				.Err(e) => .Err(smart_socket.SocketError.New(.Tls, e.ToString()))
+			}
+		}
+	}
+}
+
+/// Connects a `net.TcpStream` and optionally upgrades it via `tls` or `tlcp` into a `smart_socket.CustomTransport`.
+pub fun ConnectClientTransport(
+	host: String,
+	port: U16,
+	security: ClientTransportSecurity,
+) -> smart_socket.CustomTransport ! GbError {
+	match security {
+		.Plain => {
+			let addr = match net.SocketAddr.FromHostPort(host, port) {
+				.Some(a) => a
+				.None => return .Err(GbError.New(.TransportError, "transport: invalid host/port"))
+			}
+			let tcp = match net.TcpStream.Connect(addr) {
+				.Ok(s) => s
+				.Err(e) => return .Err(GbError.New(.TransportError, e.ToString()))
+			}
+			let tcpBox = box tcp
+			.Ok(smart_socket.CustomTransport{
+				readInto: (dst, maxBytes) => {
+					match (*tcpBox).Read(dst, maxBytes) {
+						.Ok(n) => .Ok(n)
+						.Err(e) => {
+							if e.kind == .TimedOut || e.kind == .WouldBlock {
+								.Err(smart_socket.SocketError.New(.Timeout, e.message))
+							} else {
+								.Err(smart_socket.SocketError.New(.Io, e.message))
+							}
+						}
+					}
+				}
+				writeAll: (data) => {
+					var off: I64 = 0
+					for off < data.Len() {
+						match (*tcpBox).Write(data[off..data.Len()]) {
+							.Ok(n) => {
+								if n <= 0 {
+									return .Err(smart_socket.SocketError.New(.Io, "short TCP write"))
+								}
+								off += n
+							}
+							.Err(e) => return .Err(smart_socket.SocketError.New(.Io, e.message))
+						}
+					}
+					.Ok(.())
+				}
+				setReadTimeoutMs: (ms) => { (*tcpBox).SetReadTimeout(time.Duration.FromMillis(ms)) }
+				close: () => { (*tcpBox).Close() }
+			})
+		}
+		.Tls13(cfg) => {
+			match tls.TlsClient.Connect(host, port as I64, cfg) {
+				.Ok(ts) => .Ok(WrapTlsCustomTransport(ts))
+				.Err(msg) => .Err(GbError.New(.TransportError, "tls connect: " + msg))
+			}
+		}
+		.Tlcp11(cfg) => {
+			match tlcp.TlcpClient.Connect(host, port as I64, cfg) {
+				.Ok(ts) => .Ok(WrapTlcpCustomTransport(ts))
+				.Err(e) => .Err(GbError.New(.TransportError, "tlcp connect: " + e.ToString()))
+			}
+		}
+	}
+}
+
+/// Helper encoding and sending a `SipMessage` on an active `smart_socket.Session`.
+pub fun SendSipOnSession(session: smart_socket.Session, msg: SipMessage) -> Unit ! GbError {
+	let wire = try EncodeSipMessage(msg)
+	match session.WriteFlush(wire.AsSlice()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(GbError.New(.TransportError, "sip send: " + e.ToString()))
+	}
+}
+
+/// Helper encoding and sending an RFC 4571 framed `RtpPsPacket` on an active `smart_socket.Session`.
+pub fun SendRtpOnSession(session: smart_socket.Session, pkt: RtpPsPacket) -> Unit ! GbError {
+	let rawRtp = try EncodeRtpPsPacket(pkt)
+	let framed = try EncodeRfc4571Frame(rawRtp.AsSlice())
+	match session.WriteFlush(framed.AsSlice()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(GbError.New(.TransportError, "rtp send: " + e.ToString()))
+	}
+}
+
+/// High-level GB/T 28181 SIP-over-TCP server powered by `smart_socket.QuickServer[SipMessage]`.
+pub struct GbSipTcpServer {
+	inner: smart_socket.QuickServer[SipMessage]
+}
+
+def GbSipTcpServer {
+	/// Creates a `GbSipTcpServer` with custom `limits`, transport `security`, and `onMessage` handler.
+	pub fun New(
+		limits: SipLimits,
+		security: ServerTransportSecurity,
+		onMessage: (smart_socket.Session, SipMessage) -> Unit,
+	) -> GbSipTcpServer {
+		let proto = SipTcpProtocol(limits)
+		let proc = smart_socket.MessageProcessor[SipMessage].FromHandler(onMessage)
+		let opts = smart_socket.ServerOptions{ maxReadBufferBytes: limits.maxMessageBytes * 4; noDelay: true }
+		let base = smart_socket.QuickServer[SipMessage].New(proto, proc).WithOptions(opts)
+		let secured = ConfigureServerSecurity[SipMessage](base, security)
+		GbSipTcpServer{ inner: secured }
+	}
+
+	/// Binds and listens on `host:port` (pass `0` for an ephemeral port).
+	pub fun Listen(var self, host: String, port: U16) -> Unit ! GbError {
+		match self.inner.Listen(host, port) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(GbError.New(.TransportError, e.ToString()))
+		}
+	}
+
+	/// Starts the background accept loop.
+	pub fun Start(var self) -> Unit ! GbError {
+		match self.inner.Start() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(GbError.New(.TransportError, e.ToString()))
+		}
+	}
+
+	/// Returns the bound listening port.
+	pub fun Port(self) -> U16 {
+		self.inner.Port()
+	}
+
+	/// Gracefully stops the server and waits for all sessions to exit.
+	pub fun Shutdown(var self) {
+		self.inner.Shutdown()
+	}
+}
+
+/// High-level GB/T 28181 RFC 4571 RTP-over-TCP media receiver powered by `smart_socket.QuickServer[RtpPsPacket]`.
+pub struct GbRtpTcpReceiver {
+	inner: smart_socket.QuickServer[RtpPsPacket]
+}
+
+def GbRtpTcpReceiver {
+	/// Creates a `GbRtpTcpReceiver` delivering validated `RtpPsPacket` frames to `onPacket`.
+	pub fun New(
+		maxPacketBytes: I64,
+		security: ServerTransportSecurity,
+		onPacket: (smart_socket.Session, RtpPsPacket) -> Unit,
+	) -> GbRtpTcpReceiver {
+		let proto = RtpTcpProtocol(maxPacketBytes)
+		let proc = smart_socket.MessageProcessor[RtpPsPacket].FromHandler(onPacket)
+		let opts = smart_socket.ServerOptions{ maxReadBufferBytes: 1048576; noDelay: true }
+		let base = smart_socket.QuickServer[RtpPsPacket].New(proto, proc).WithOptions(opts)
+		let secured = ConfigureServerSecurity[RtpPsPacket](base, security)
+		GbRtpTcpReceiver{ inner: secured }
+	}
+
+	/// Binds and listens on `host:port` (pass `0` for an ephemeral port).
+	pub fun Listen(var self, host: String, port: U16) -> Unit ! GbError {
+		match self.inner.Listen(host, port) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(GbError.New(.TransportError, e.ToString()))
+		}
+	}
+
+	/// Starts accepting incoming TCP passive RTP media connections.
+	pub fun Start(var self) -> Unit ! GbError {
+		match self.inner.Start() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(GbError.New(.TransportError, e.ToString()))
+		}
+	}
+
+	/// Returns the bound listening port.
+	pub fun Port(self) -> U16 {
+		self.inner.Port()
+	}
+
+	/// Gracefully stops the receiver and waits for active media streams to close.
+	pub fun Shutdown(var self) {
+		self.inner.Shutdown()
+	}
+}

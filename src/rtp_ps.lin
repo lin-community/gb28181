@@ -1,0 +1,821 @@
+//! RFC 4571 RTP-over-TCP framing and ISO/IEC 13818-1 MPEG-PS over RTP muxer & demuxer.
+//!
+//! Reuses `rtsp.ParseRtpPacket` and `rtsp.BuildRtpPacket` for RFC 3550 RTP headers, and `bytes`
+//! for big-endian integer framing. Enforces strict bounds checks against truncated, malformed,
+//! or length-bomb Pack Header (`0x000001BA`), System Header (`0x000001BB`), Program Stream Map
+//! (`0x000001BC`), and PES (`0x000001E0` / `0x000001C0`) packets.
+
+import bytes
+import rtsp
+
+/// MPEG-PS start code stream IDs (fourth byte after `0x00 0x00 0x01`).
+pub const PS_SID_PACK_HEADER: U8 = 0xBAu8
+pub const PS_SID_SYSTEM_HEADER: U8 = 0xBBu8
+pub const PS_SID_PSM: U8 = 0xBCu8
+pub const PS_SID_PRIVATE_1: U8 = 0xBDu8
+pub const PS_SID_PADDING: U8 = 0xBEu8
+pub const PS_SID_PRIVATE_2: U8 = 0xBFu8
+pub const PS_SID_AUDIO_BASE: U8 = 0xC0u8
+pub const PS_SID_VIDEO_BASE: U8 = 0xE0u8
+
+/// GB/T 28181 Program Stream Map (PSM) elementary stream type codes.
+pub const PS_STREAM_TYPE_MPEG4: U8 = 0x10u8
+pub const PS_STREAM_TYPE_H264: U8 = 0x1Bu8
+pub const PS_STREAM_TYPE_H265: U8 = 0x24u8
+pub const PS_STREAM_TYPE_SVAC_VIDEO: U8 = 0x80u8
+pub const PS_STREAM_TYPE_G711A: U8 = 0x90u8
+pub const PS_STREAM_TYPE_G711U: U8 = 0x91u8
+pub const PS_STREAM_TYPE_G722_1: U8 = 0x92u8
+pub const PS_STREAM_TYPE_G723_1: U8 = 0x93u8
+pub const PS_STREAM_TYPE_AAC: U8 = 0x0Fu8
+
+/// Default maximum RFC 4571 RTP-over-TCP frame length (`65535` bytes).
+pub const MAX_RFC4571_PACKET_BYTES: I64 = 65535
+
+/// Hard ceiling for a single reassembled elementary access unit (`4 MiB`).
+pub const MAX_ES_FRAME_BYTES: I64 = 4194304
+
+/// Hard ceiling for buffered MPEG-PS demux bytes (`8 MiB`).
+pub const MAX_PS_BUFFER_BYTES: I64 = 8388608
+
+/// Elementary media codec identified from MPEG-PS PSM or PES stream ID.
+pub enum ElementaryCodec {
+	H264
+	H265
+	G711A
+	G711U
+	Aac
+	Svac
+	Unknown(U8)
+}
+
+def ElementaryCodec: Eq, ToString {
+	pub fun Eq(self, other: ElementaryCodec) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.H264 => "H.264"
+			.H265 => "H.265"
+			.G711A => "G.711A"
+			.G711U => "G.711U"
+			.Aac => "AAC"
+			.Svac => "SVAC"
+			.Unknown(t) => "Unknown(" + (t as I64).ToString() + ")"
+		}
+	}
+}
+
+/// Maps a PSM `stream_type` byte to `ElementaryCodec`.
+pub fun CodecFromStreamType(st: U8) -> ElementaryCodec {
+	if st == PS_STREAM_TYPE_H264 {
+		return .H264
+	}
+	if st == PS_STREAM_TYPE_H265 {
+		return .H265
+	}
+	if st == PS_STREAM_TYPE_G711A {
+		return .G711A
+	}
+	if st == PS_STREAM_TYPE_G711U {
+		return .G711U
+	}
+	if st == PS_STREAM_TYPE_AAC {
+		return .Aac
+	}
+	if st == PS_STREAM_TYPE_SVAC_VIDEO {
+		return .Svac
+	}
+	.Unknown(st)
+}
+
+/// Maps an `ElementaryCodec` back to its GB/T 28181 PSM `stream_type` byte.
+pub fun StreamTypeFromCodec(codec: ElementaryCodec) -> U8 {
+	match codec {
+		.H264 => PS_STREAM_TYPE_H264
+		.H265 => PS_STREAM_TYPE_H265
+		.G711A => PS_STREAM_TYPE_G711A
+		.G711U => PS_STREAM_TYPE_G711U
+		.Aac => PS_STREAM_TYPE_AAC
+		.Svac => PS_STREAM_TYPE_SVAC_VIDEO
+		.Unknown(t) => t
+	}
+}
+
+/// Parsed RFC 3550 RTP packet carrying an MPEG-PS payload slice (reusing `rtsp.RtpHeader`).
+pub struct RtpPsPacket {
+	pub header: rtsp.RtpHeader
+	pub payload: List[U8]
+}
+
+/// Decodes a raw RFC 3550 RTP packet via `rtsp.ParseRtpPacket` into `RtpPsPacket`.
+pub fun DecodeRtpPsPacket(raw: Slice[U8]) -> RtpPsPacket ! GbError {
+	let hdr = match rtsp.ParseRtpPacket(raw) {
+		.Ok(h) => h
+		.Err(e) => return .Err(GbError.New(.InvalidRtp, "rtp: " + e.ToString()))
+	}
+	let plSlice = match hdr.PayloadSlice(raw) {
+		.Ok(s) => s
+		.Err(e) => return .Err(GbError.New(.TruncatedPacket, "rtp: " + e.ToString()))
+	}
+	let pl = List[U8].WithCapacity(plSlice.Len())
+	if plSlice.Len() > 0 {
+		pl.AppendSlice(plSlice)
+	}
+	.Ok(RtpPsPacket{ header: hdr; payload: pl })
+}
+
+/// Encodes an `RtpPsPacket` back to wire RTP bytes via `rtsp.BuildRtpPacket`.
+pub fun EncodeRtpPsPacket(pkt: RtpPsPacket) -> List[U8] ! GbError {
+	match rtsp.BuildRtpPacket(pkt.header, pkt.payload.AsSlice()) {
+		.Ok(bs) => .Ok(bs)
+		.Err(e) => .Err(GbError.New(.InvalidRtp, "rtp: " + e.ToString()))
+	}
+}
+
+// --- RFC 4571 RTP-over-TCP Framing (2-byte big-endian length prefix) ---
+
+/// Wraps a raw RTP packet in RFC 4571 2-byte big-endian length-prefixed framing.
+pub fun EncodeRfc4571Frame(rtpPacket: Slice[U8]) -> List[U8] ! GbError {
+	let n = rtpPacket.Len()
+	if n == 0 || n > MAX_RFC4571_PACKET_BYTES {
+		return .Err(GbError.New(.LimitExceeded, "rfc4571: RTP packet size out of range 1..65535"))
+	}
+	let out = List[U8].WithCapacity(2 + n)
+	bytes.AppendU16Be(out, n as U16)
+	out.AppendSlice(rtpPacket)
+	.Ok(out)
+}
+
+/// Stateful Sans-IO RFC 4571 RTP-over-TCP deframer.
+pub struct Rfc4571Framer {
+	buf: List[U8]
+	readPos: I64
+	maxPacketBytes: I64
+	maxBufferBytes: I64
+}
+
+def Rfc4571Framer {
+	/// Creates an RFC 4571 deframer enforcing `maxPacketBytes` (<= 65535).
+	pub fun New(maxPacketBytes: I64) -> Rfc4571Framer {
+		let cap = if maxPacketBytes > 0 && maxPacketBytes <= MAX_RFC4571_PACKET_BYTES {
+			maxPacketBytes
+		} else {
+			MAX_RFC4571_PACKET_BYTES
+		}
+		Rfc4571Framer{
+			buf: List[U8].WithCapacity(4096)
+			readPos: 0
+			maxPacketBytes: cap
+			maxBufferBytes: cap * 4
+		}
+	}
+
+	/// Feeds incoming TCP stream bytes and appends all complete raw RTP packets to `out`.
+	pub fun Feed(var self, chunk: Slice[U8], out: List[List[U8]]) -> Unit ! GbError {
+		let unread = self.buf.Len() - self.readPos
+		if chunk.Len() > self.maxBufferBytes - unread {
+			return .Err(GbError.New(.LimitExceeded, "rfc4571: stream buffer limit exceeded"))
+		}
+		if self.readPos == self.buf.Len() {
+			self.buf.Clear()
+			self.readPos = 0
+		} else if self.readPos >= 4096 {
+			let rem = List[U8].WithCapacity(unread + chunk.Len())
+			rem.AppendSlice(self.buf.AsSlice()[self.readPos..self.buf.Len()])
+			self.buf = rem
+			self.readPos = 0
+		}
+		if chunk.Len() > 0 {
+			self.buf.AppendSlice(chunk)
+		}
+
+		for self.buf.Len() - self.readPos >= 2 {
+			let sl = self.buf.AsSlice()
+			let frameLenU16 = match bytes.ReadU16BeSlice(sl, self.readPos) {
+				.Ok(v) => v
+				.Err(_) => break
+			}
+			let frameLen = frameLenU16 as I64
+			if frameLen == 0 {
+				self.buf.Clear()
+				self.readPos = 0
+				return .Err(GbError.New(.InvalidRtp, "rfc4571: zero-length RTP frame"))
+			}
+			if frameLen > self.maxPacketBytes {
+				self.buf.Clear()
+				self.readPos = 0
+				return .Err(GbError.New(.LimitExceeded, "rfc4571: RTP frame exceeds maxPacketBytes"))
+			}
+			if self.buf.Len() - self.readPos < 2 + frameLen {
+				break
+			}
+			let pkt = List[U8].WithCapacity(frameLen)
+			pkt.AppendSlice(sl[self.readPos + 2..self.readPos + 2 + frameLen])
+			out.Push(pkt)
+			self.readPos += 2 + frameLen
+		}
+		if self.readPos == self.buf.Len() {
+			self.buf.Clear()
+			self.readPos = 0
+		}
+		.Ok(.())
+	}
+}
+
+// --- Elementary Access Unit & MPEG-PS Muxer ---
+
+/// Demuxed elementary media access unit (H.264 / H.265 / G.711 / AAC).
+pub struct ElementaryFrame {
+	pub codec: ElementaryCodec
+	pub streamId: U8
+	pub pts: U64
+	pub hasPts: Bool
+	pub isKeyframe: Bool
+	pub data: List[U8]
+}
+
+/// Appends a 14-byte ISO/IEC 13818-1 MPEG-2 Program Stream Pack Header (`0x000001BA`) with 90 kHz SCR.
+pub fun AppendPsPackHeader(out: List[U8], scr90k: U64) {
+	// Start code 0x000001BA
+	out.Push(0x00u8)
+	out.Push(0x00u8)
+	out.Push(0x01u8)
+	out.Push(PS_SID_PACK_HEADER)
+	let scr = scr90k & 0x1FFFFFFFFu64 // 33-bit base
+	// '01' | scr[32..30] | '1' | scr[29..28]
+	let b4 = 0x44u8 | (((scr >> 27u64) & 0x38u64) as U8) | (((scr >> 28u64) & 0x03u64) as U8)
+	let b5 = ((scr >> 20u64) & 0xFFu64) as U8
+	// scr[19..15] | '1' | scr[14..13]
+	let b6 = (((scr >> 12u64) & 0xF8u64) as U8) | 0x04u8 | (((scr >> 13u64) & 0x03u64) as U8)
+	let b7 = ((scr >> 5u64) & 0xFFu64) as U8
+	// scr[4..0] | '1' | scr_ext[8..7]=0
+	let b8 = (((scr & 0x1Fu64) << 3u64) as U8) | 0x04u8
+	// scr_ext[6..0]=0 | '1'
+	let b9 = 0x01u8
+	out.Push(b4)
+	out.Push(b5)
+	out.Push(b6)
+	out.Push(b7)
+	out.Push(b8)
+	out.Push(b9)
+	// program_mux_rate (22 bits) + marker '11'
+	out.Push(0x00u8)
+	out.Push(0x00u8)
+	out.Push(0x03u8)
+	// reserved '11111' + pack_stuffing_length = 0
+	out.Push(0xF8u8)
+}
+
+/// Appends an ISO/IEC 13818-1 System Header (`0x000001BB`, 18 bytes total) declaring video + audio stream bounds.
+pub fun AppendPsSystemHeader(out: List[U8]) {
+	out.Push(0x00u8)
+	out.Push(0x00u8)
+	out.Push(0x01u8)
+	out.Push(PS_SID_SYSTEM_HEADER)
+	bytes.AppendU16Be(out, 12u16) // header_length = 12
+	// rate_bound (22 bits) with markers
+	out.Push(0x80u8)
+	out.Push(0xFFu8)
+	out.Push(0xFFu8)
+	// audio_bound=1, fixed=0, csps=0
+	out.Push(0x04u8)
+	// system_audio_lock=1, system_video_lock=1, marker=1, video_bound=1
+	out.Push(0xE1u8)
+	// packet_rate_restriction=0, reserved=0x7F
+	out.Push(0x7Fu8)
+	// Stream bound entry 1: video 0xE0
+	out.Push(PS_SID_VIDEO_BASE)
+	out.Push(0xE0u8)
+	out.Push(0x20u8)
+	// Stream bound entry 2: audio 0xC0
+	out.Push(PS_SID_AUDIO_BASE)
+	out.Push(0xC0u8)
+	out.Push(0x20u8)
+}
+
+/// Appends a Program Stream Map (`0x000001BC`) mapping `0xE0 -> videoCodec` and optional `0xC0 -> audioCodec`.
+pub fun AppendPsMap(out: List[U8], videoCodec: ElementaryCodec, hasAudio: Bool, audioCodec: ElementaryCodec) {
+	let esMapLen: U16 = if hasAudio { 8u16 } else { 4u16 }
+	// body = 2B flags + 2B ps_info_len(0) + 2B es_map_len + esMapLen + 4B crc32
+	let psmLen: U16 = 10u16 + esMapLen
+	out.Push(0x00u8)
+	out.Push(0x00u8)
+	out.Push(0x01u8)
+	out.Push(PS_SID_PSM)
+	bytes.AppendU16Be(out, psmLen)
+	// current_next_indicator=1, version=1
+	out.Push(0xE1u8)
+	// reserved + marker_bit=1
+	out.Push(0xFFu8)
+	// program_stream_info_length = 0
+	bytes.AppendU16Be(out, 0u16)
+	// elementary_stream_map_length
+	bytes.AppendU16Be(out, esMapLen)
+	// Video entry
+	out.Push(StreamTypeFromCodec(videoCodec))
+	out.Push(PS_SID_VIDEO_BASE)
+	bytes.AppendU16Be(out, 0u16)
+	if hasAudio {
+		out.Push(StreamTypeFromCodec(audioCodec))
+		out.Push(PS_SID_AUDIO_BASE)
+		bytes.AppendU16Be(out, 0u16)
+	}
+	// 4-byte CRC placeholder (ISO/IEC 13818-1 MPEG-2 CRC32)
+	bytes.AppendU32Be(out, 0u32)
+}
+
+fun EncodePts5Bytes(out: List[U8], pts: U64) {
+	let p = pts & 0x1FFFFFFFFu64
+	out.Push(0x21u8 | (((p >> 29u64) & 0x0Eu64) as U8))
+	out.Push(((p >> 22u64) & 0xFFu64) as U8)
+	out.Push((((p >> 14u64) & 0xFEu64) as U8) | 0x01u8)
+	out.Push(((p >> 7u64) & 0xFFu64) as U8)
+	out.Push((((p & 0x7Fu64) << 1u64) as U8) | 0x01u8)
+}
+
+fun DecodePts5Bytes(buf: Slice[U8], off: I64) -> U64 {
+	let b0 = buf[off] as U64
+	let b1 = buf[off + 1] as U64
+	let b2 = buf[off + 2] as U64
+	let b3 = buf[off + 3] as U64
+	let b4 = buf[off + 4] as U64
+	(((b0 >> 1u64) & 0x07u64) << 30u64) | (b1 << 22u64) | (((b2 >> 1u64) & 0x7Fu64) << 15u64) |
+		(b3 << 7u64) | ((b4 >> 1u64) & 0x7Fu64)
+}
+
+/// Appends one or more PES packets (`0x000001<streamId>`) carrying `esPayload` with optional 90 kHz PTS.
+pub fun AppendPesPackets(
+	out: List[U8],
+	streamId: U8,
+	pts: U64,
+	includePts: Bool,
+	esPayload: Slice[U8],
+) -> Unit ! GbError {
+	if esPayload.Len() > MAX_ES_FRAME_BYTES {
+		return .Err(GbError.New(.LimitExceeded, "ps: elementary payload exceeds MAX_ES_FRAME_BYTES"))
+	}
+	let maxChunk: I64 = 65000
+	var off: I64 = 0
+	var first = true
+	if esPayload.Len() == 0 {
+		return .Ok(.())
+	}
+	for off < esPayload.Len() {
+		let rem = esPayload.Len() - off
+		let take = if rem > maxChunk { maxChunk } else { rem }
+		let writePts = first && includePts
+		let optHdrDataLen: I64 = if writePts { 5 } else { 0 }
+		let pesPacketLen = 3 + optHdrDataLen + take
+		out.Push(0x00u8)
+		out.Push(0x00u8)
+		out.Push(0x01u8)
+		out.Push(streamId)
+		bytes.AppendU16Be(out, pesPacketLen as U16)
+		// '10' | scrambling=0 | priority=0 | data_alignment=1 | copyright=0 | original=0
+		out.Push(0x84u8)
+		// pts_dts_flags = '10' (0x80) if PTS present, else 0x00
+		out.Push(if writePts { 0x80u8 } else { 0x00u8 })
+		out.Push(optHdrDataLen as U8)
+		if writePts {
+			EncodePts5Bytes(out, pts)
+		}
+		out.AppendSlice(esPayload[off..off + take])
+		off += take
+		first = false
+	}
+	.Ok(.())
+}
+
+/// Muxes a video or audio elementary access unit into a complete MPEG-PS packet sequence.
+///
+/// Keyframes emit Pack Header (`0xBA`) + System Header (`0xBB`) + PSM (`0xBC`) + PES (`0xE0`).
+/// Non-keyframes emit Pack Header (`0xBA`) + PES (`0xE0` / `0xC0`).
+pub fun MuxElementaryToPs(
+	videoCodec: ElementaryCodec,
+	audioCodec: ElementaryCodec,
+	hasAudioStream: Bool,
+	isVideo: Bool,
+	isKeyframe: Bool,
+	pts: U64,
+	payload: Slice[U8],
+) -> List[U8] ! GbError {
+	if payload.Len() == 0 {
+		return .Err(GbError.New(.InvalidPs, "ps: cannot mux empty elementary frame"))
+	}
+	if payload.Len() > MAX_ES_FRAME_BYTES {
+		return .Err(GbError.New(.LimitExceeded, "ps: elementary frame exceeds MAX_ES_FRAME_BYTES"))
+	}
+	let out = List[U8].WithCapacity(payload.Len() + 128)
+	AppendPsPackHeader(out, pts)
+	if isVideo && isKeyframe {
+		AppendPsSystemHeader(out)
+		AppendPsMap(out, videoCodec, hasAudioStream, audioCodec)
+	}
+	let sid = if isVideo {
+		PS_SID_VIDEO_BASE
+	} else {
+		PS_SID_AUDIO_BASE
+	}
+	try AppendPesPackets(out, sid, pts, true, payload)
+	.Ok(out)
+}
+
+/// Splits an MPEG-PS access unit byte buffer into RFC 3550 RTP packets (via `rtsp.BuildRtpPacket`),
+/// setting RTP `marker = true` on the final packet of the frame.
+pub fun PacketizePsToRtp(
+	psBytes: Slice[U8],
+	ssrc: U32,
+	seqStart: U16,
+	rtpTimestamp: U32,
+	payloadType: U8,
+	maxRtpPayload: I64,
+) -> List[List[U8]] ! GbError {
+	if psBytes.Len() == 0 {
+		return .Err(GbError.New(.InvalidPs, "ps: empty PS payload for RTP packetization"))
+	}
+	let mtu = if maxRtpPayload >= 64 {
+		maxRtpPayload
+	} else {
+		1400
+	}
+	let packets = List[List[U8]].New()
+	var off: I64 = 0
+	var seq = seqStart
+	for off < psBytes.Len() {
+		let rem = psBytes.Len() - off
+		let take = if rem > mtu { mtu } else { rem }
+		let isLast = off + take >= psBytes.Len()
+		let hdr = rtsp.RtpHeader.New(payloadType, seq, rtpTimestamp, ssrc, isLast)
+		let pkt = match rtsp.BuildRtpPacket(hdr, psBytes[off..off + take]) {
+			.Ok(b) => b
+			.Err(e) => return .Err(GbError.New(.InvalidRtp, "rtp: " + e.ToString()))
+		}
+		packets.Push(pkt)
+		off += take
+		seq = seq + 1u16
+	}
+	.Ok(packets)
+}
+
+// --- Stateful Bounds-Checked MPEG-PS over RTP Demuxer ---
+
+/// Stateful GB/T 28181 MPEG-PS over RTP demuxer extracting H.264 / H.265 / G.711 / AAC elementary frames.
+pub struct PsDemuxer {
+	expectedSsrc: ?U32
+	streamTypes: Map[U8, U8]
+	psBuf: List[U8]
+	curStreamId: U8
+	curPts: U64
+	curHasPts: Bool
+	curKeyframe: Bool
+	curEs: List[U8]
+	hasCurEs: Bool
+	maxFrameBytes: I64
+	maxBufferBytes: I64
+	lastRtpSeq: U16
+	hasRtpSeq: Bool
+	rtpSeqGaps: I64
+}
+
+def PsDemuxer {
+	/// Creates a `PsDemuxer` with default bounds (`4 MiB` max frame, `8 MiB` max PS buffer).
+	pub fun New() -> PsDemuxer {
+		PsDemuxer{
+			expectedSsrc: .None
+			streamTypes: Map[U8, U8].New()
+			psBuf: List[U8].WithCapacity(4096)
+			curStreamId: 0u8
+			curPts: 0u64
+			curHasPts: false
+			curKeyframe: false
+			curEs: List[U8].WithCapacity(4096)
+			hasCurEs: false
+			maxFrameBytes: MAX_ES_FRAME_BYTES
+			maxBufferBytes: MAX_PS_BUFFER_BYTES
+			lastRtpSeq: 0u16
+			hasRtpSeq: false
+			rtpSeqGaps: 0
+		}
+	}
+
+	/// Restricts RTP ingestion to packets matching `ssrc`.
+	pub fun WithExpectedSsrc(var self, ssrc: U32) {
+		self.expectedSsrc = .Some(ssrc)
+	}
+
+	/// Returns the count of detected RTP sequence number gaps.
+	pub fun RtpSeqGaps(self) -> I64 {
+		self.rtpSeqGaps
+	}
+
+	/// Returns the discovered PSM codec for `streamId`, or a fallback inferred from the stream ID range.
+	pub fun CodecForStream(self, streamId: U8) -> ElementaryCodec {
+		match self.streamTypes.Get(streamId) {
+			.Some(st) => CodecFromStreamType(st)
+			.None => if streamId >= 0xE0u8 && streamId <= 0xEFu8 {
+				.H264
+			} else if streamId >= 0xC0u8 && streamId <= 0xDFu8 {
+				.G711A
+			} else {
+				.Unknown(streamId)
+			}
+		}
+	}
+
+	fun EmitCurrentFrame(var self, out: List[ElementaryFrame]) {
+		if !self.hasCurEs || self.curEs.Len() == 0 {
+			self.curEs.Clear()
+			self.hasCurEs = false
+			self.curKeyframe = false
+			return
+		}
+		let payload = List[U8].WithCapacity(self.curEs.Len())
+		payload.AppendSlice(self.curEs.AsSlice())
+		out.Push(ElementaryFrame{
+			codec: self.CodecForStream(self.curStreamId)
+			streamId: self.curStreamId
+			pts: self.curPts
+			hasPts: self.curHasPts
+			isKeyframe: self.curKeyframe
+			data: payload
+		})
+		self.curEs.Clear()
+		self.hasCurEs = false
+		self.curKeyframe = false
+	}
+
+	/// Feeds one raw RFC 3550 RTP packet (parsed via `rtsp.ParseRtpPacket`) and appends any completed frames to `out`.
+	pub fun FeedRtpPacket(var self, rawRtp: Slice[U8], out: List[ElementaryFrame]) -> Unit ! GbError {
+		let pkt = try DecodeRtpPsPacket(rawRtp)
+		match self.expectedSsrc {
+			.Some(exp) => if pkt.header.ssrc != exp {
+				return .Err(GbError.New(.InvalidRtp, "rtp: SSRC mismatch"))
+			}
+			.None => {}
+		}
+		if self.hasRtpSeq {
+			let expectedNext = self.lastRtpSeq + 1u16
+			if pkt.header.sequenceNumber != expectedNext {
+				self.rtpSeqGaps += 1
+			}
+		}
+		self.lastRtpSeq = pkt.header.sequenceNumber
+		self.hasRtpSeq = true
+
+		try self.FeedPsBytes(pkt.payload.AsSlice(), out)
+		if pkt.header.marker {
+			try self.Flush(out)
+		}
+		.Ok(.())
+	}
+
+	/// Feeds raw MPEG-PS stream bytes and extracts completed elementary access units into `out`.
+	pub fun FeedPsBytes(var self, chunk: Slice[U8], out: List[ElementaryFrame]) -> Unit ! GbError {
+		if chunk.Len() > self.maxBufferBytes - self.psBuf.Len() {
+			self.psBuf.Clear()
+			return .Err(GbError.New(.LimitExceeded, "ps: stream buffer exceeds maxBufferBytes"))
+		}
+		if chunk.Len() > 0 {
+			self.psBuf.AppendSlice(chunk)
+		}
+		let consumed = try self.ParseBufferedPs(out)
+		if consumed >= self.psBuf.Len() {
+			self.psBuf.Clear()
+		} else if consumed > 0 {
+			let remLen = self.psBuf.Len() - consumed
+			let rem = List[U8].WithCapacity(remLen)
+			rem.AppendSlice(self.psBuf.AsSlice()[consumed..self.psBuf.Len()])
+			self.psBuf = rem
+		}
+		.Ok(.())
+	}
+
+	/// Flushes any buffered complete elementary frame (e.g. on RTP marker bit or end-of-stream).
+	pub fun Flush(var self, out: List[ElementaryFrame]) -> Unit ! GbError {
+		if self.psBuf.Len() > 0 {
+			let consumed = try self.ParseBufferedPs(out)
+			if consumed >= self.psBuf.Len() {
+				self.psBuf.Clear()
+			} else if consumed > 0 {
+				let remLen = self.psBuf.Len() - consumed
+				let rem = List[U8].WithCapacity(remLen)
+				rem.AppendSlice(self.psBuf.AsSlice()[consumed..self.psBuf.Len()])
+				self.psBuf = rem
+			}
+		}
+		self.EmitCurrentFrame(out)
+		.Ok(.())
+	}
+
+	fun ParseBufferedPs(var self, out: List[ElementaryFrame]) -> I64 ! GbError {
+		let data = self.psBuf.AsSlice()
+		let n = data.Len()
+		var off: I64 = 0
+		for off < n {
+			// Need at least 4 bytes for a start code 0x00 0x00 0x01 <sid>
+			if !HasBounds(n, off, 4) {
+				break
+			}
+			if data[off] != 0x00u8 || data[off + 1] != 0x00u8 || data[off + 2] != 0x01u8 {
+				return .Err(GbError.New(.InvalidPs, "ps: missing 0x000001 start code prefix"))
+			}
+			let sid = data[off + 3]
+
+			// 1. Pack Header (0x000001BA)
+			if sid == PS_SID_PACK_HEADER {
+				if !HasBounds(n, off, 14) {
+					break
+				}
+				// Verify MPEG-2 pack header marker bits ('01xxx1xx')
+				if (data[off + 4] & 0xC4u8) != 0x44u8 {
+					return .Err(GbError.New(.InvalidPs, "ps: malformed MPEG-2 Pack Header marker bits"))
+				}
+				let stuffingLen = (data[off + 13] & 0x07u8) as I64
+				let totalPack = 14 + stuffingLen
+				if !HasBounds(n, off, totalPack) {
+					break
+				}
+				// New Pack Header closes any previously accumulated elementary access unit
+				if self.hasCurEs {
+					self.EmitCurrentFrame(out)
+				}
+				off += totalPack
+				continue
+			}
+
+			// 2. System Header (0x000001BB)
+			if sid == PS_SID_SYSTEM_HEADER {
+				if !HasBounds(n, off, 6) {
+					break
+				}
+				let hdrLen = match bytes.ReadU16BeSlice(data, off + 4) {
+					.Ok(v) => v as I64
+					.Err(_) => return .Err(GbError.New(.TruncatedPacket, "ps: truncated System Header"))
+				}
+				if hdrLen < 6 {
+					return .Err(GbError.New(.InvalidPs, "ps: System Header length < 6"))
+				}
+				if !HasBounds(n, off, 6 + hdrLen) {
+					break
+				}
+				self.curKeyframe = true
+				off += 6 + hdrLen
+				continue
+			}
+
+			// 3. Program Stream Map (0x000001BC)
+			if sid == PS_SID_PSM {
+				if !HasBounds(n, off, 6) {
+					break
+				}
+				let psmLen = match bytes.ReadU16BeSlice(data, off + 4) {
+					.Ok(v) => v as I64
+					.Err(_) => return .Err(GbError.New(.TruncatedPacket, "ps: truncated PSM header"))
+				}
+				if psmLen < 10 || psmLen > 1018 {
+					return .Err(GbError.New(.InvalidPs, "ps: PSM length out of ISO/IEC 13818-1 bounds (10..1018)"))
+				}
+				if !HasBounds(n, off, 6 + psmLen) {
+					break
+				}
+				let bodyStart = off + 6
+				let bodyEnd = bodyStart + psmLen
+				let crcStart = bodyEnd - 4
+				// 2B flags + 2B ps_info_len
+				let psInfoLen = match bytes.ReadU16BeSlice(data, bodyStart + 2) {
+					.Ok(v) => v as I64
+					.Err(_) => return .Err(GbError.New(.InvalidPs, "ps: invalid PSM info length"))
+				}
+				let esMapLenOff = bodyStart + 4 + psInfoLen
+				if !HasBounds(crcStart, esMapLenOff, 2) {
+					return .Err(GbError.New(.InvalidPs, "ps: PSM program_stream_info_length exceeds PSM bounds"))
+				}
+				let esMapLen = match bytes.ReadU16BeSlice(data, esMapLenOff) {
+					.Ok(v) => v as I64
+					.Err(_) => return .Err(GbError.New(.InvalidPs, "ps: invalid PSM es_map_length"))
+				}
+				let esMapStart = esMapLenOff + 2
+				if !HasBounds(crcStart, esMapStart, esMapLen) {
+					return .Err(GbError.New(.InvalidPs, "ps: PSM elementary_stream_map_length exceeds PSM bounds"))
+				}
+				let esMapEnd = esMapStart + esMapLen
+				var cur = esMapStart
+				for cur < esMapEnd {
+					if !HasBounds(esMapEnd, cur, 4) {
+						return .Err(GbError.New(.InvalidPs, "ps: truncated PSM elementary stream descriptor"))
+					}
+					let sType = data[cur]
+					let esId = data[cur + 1]
+					let esInfoLen = match bytes.ReadU16BeSlice(data, cur + 2) {
+						.Ok(v) => v as I64
+						.Err(_) => return .Err(GbError.New(.InvalidPs, "ps: invalid PSM es_info_length"))
+					}
+					if !HasBounds(esMapEnd, cur + 4, esInfoLen) {
+						return .Err(GbError.New(.InvalidPs, "ps: PSM es_info_length exceeds map bounds"))
+					}
+					self.streamTypes.Set(esId, sType)
+					cur += 4 + esInfoLen
+				}
+				self.curKeyframe = true
+				off = bodyEnd
+				continue
+			}
+
+			// 4. Padding / Private-2 (skip length-prefixed block)
+			if sid == PS_SID_PADDING || sid == PS_SID_PRIVATE_2 {
+				if !HasBounds(n, off, 6) {
+					break
+				}
+				let skipLen = match bytes.ReadU16BeSlice(data, off + 4) {
+					.Ok(v) => v as I64
+					.Err(_) => return .Err(GbError.New(.TruncatedPacket, "ps: truncated padding/private packet"))
+				}
+				if !HasBounds(n, off, 6 + skipLen) {
+					break
+				}
+				off += 6 + skipLen
+				continue
+			}
+
+			// 5. PES Video (0xE0..0xEF), Audio (0xC0..0xDF), or Private-1 (0xBD)
+			let isVideo = sid >= 0xE0u8 && sid <= 0xEFu8
+			let isAudio = sid >= 0xC0u8 && sid <= 0xDFu8
+			if isVideo || isAudio || sid == PS_SID_PRIVATE_1 {
+				if !HasBounds(n, off, 9) {
+					break
+				}
+				let pesLen = match bytes.ReadU16BeSlice(data, off + 4) {
+					.Ok(v) => v as I64
+					.Err(_) => return .Err(GbError.New(.TruncatedPacket, "ps: truncated PES length"))
+				}
+				if pesLen < 3 {
+					return .Err(GbError.New(.InvalidPs, "ps: PES packet_length < 3"))
+				}
+				if !HasBounds(n, off, 6 + pesLen) {
+					break
+				}
+				let flags1 = data[off + 6]
+				if (flags1 & 0xC0u8) != 0x80u8 {
+					return .Err(GbError.New(.InvalidPs, "ps: malformed PES marker bits (expected 0b10)"))
+				}
+				let flags2 = data[off + 7]
+				let hdrDataLen = data[off + 8] as I64
+				if hdrDataLen > pesLen - 3 {
+					return .Err(GbError.New(.InvalidPs, "ps: PES header_data_length exceeds packet_length"))
+				}
+				let ptsDtsFlags = (flags2 >> 6u8) & 0x03u8
+				var hasPts = false
+				var pts: U64 = 0u64
+				if ptsDtsFlags == 0x02u8 || ptsDtsFlags == 0x03u8 {
+					if hdrDataLen < 5 {
+						return .Err(GbError.New(.InvalidPs, "ps: PES PTS flag set but header_data_length < 5"))
+					}
+					pts = DecodePts5Bytes(data, off + 9)
+					hasPts = true
+				}
+				let payloadOff = off + 9 + hdrDataLen
+				let payloadLen = off + 6 + pesLen - payloadOff
+				if payloadLen < 0 || !HasBounds(n, payloadOff, payloadLen) {
+					return .Err(GbError.New(.InvalidPs, "ps: PES payload slice out of bounds"))
+				}
+				if isVideo || isAudio {
+					// If switching stream ID mid-pack, emit previous frame first
+					if self.hasCurEs && self.curStreamId != sid {
+						self.EmitCurrentFrame(out)
+					}
+					if !self.hasCurEs {
+						self.curStreamId = sid
+						self.curPts = pts
+						self.curHasPts = hasPts
+						self.hasCurEs = true
+					} else if hasPts && !self.curHasPts {
+						self.curPts = pts
+						self.curHasPts = true
+					}
+					if payloadLen > self.maxFrameBytes - self.curEs.Len() {
+						self.curEs.Clear()
+						self.hasCurEs = false
+						return .Err(GbError.New(.LimitExceeded, "ps: reassembled elementary frame exceeds maxFrameBytes"))
+					}
+					if payloadLen > 0 {
+						self.curEs.AppendSlice(data[payloadOff..payloadOff + payloadLen])
+					}
+				}
+				off += 6 + pesLen
+				continue
+			}
+
+			// 6. Program End Code (0x000001B9)
+			if sid == 0xB9u8 {
+				self.EmitCurrentFrame(out)
+				off += 4
+				continue
+			}
+
+			return .Err(GbError.New(.InvalidPs, "ps: unsupported start code 0x000001" + bytes.HexEncodeUpper([sid])))
+		}
+		.Ok(off)
+	}
+}

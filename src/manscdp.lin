@@ -1,0 +1,787 @@
+//! Strict MANSCDP XML codec (powered by `xml`) and 8-byte GB/T 28181 Appendix A PTZ command codec.
+//!
+//! Supported MANSCDP messages:
+//! - `Keepalive` (`Notify`)
+//! - `Catalog` (`Query` / `Response` with multi-channel `DeviceList`)
+//! - `DeviceInfo` (`Query` / `Response`)
+//! - `DeviceStatus` (`Query` / `Response`)
+//! - `Alarm` (`Notify`)
+//! - `RecordInfo` (`Query` / `Response`)
+//! - `DeviceControl` (`Control` with 8-byte `PTZCmd` hex validation)
+//!
+//! All XML parsing and writing delegates strictly to `xml.ParseWith` / `xml.XmlWriter`,
+//! which disable DTD/ENTITY expansion (XXE) and enforce strict byte/depth/node limits.
+
+import bytes
+import xml
+
+/// Default MANSCDP XML resource limits (depth 16, 32 attrs, 64 KiB max bytes, XXE disabled).
+pub fun ManscdpXmlLimits() -> xml.XmlLimits {
+	xml.XmlLimits.New(16, 32, 65536)
+}
+
+// --- 8-byte GB/T 28181 Appendix A PTZ Command Codec ---
+
+/// PTZ header sync byte (`0xA5`).
+pub const PTZ_SYNC_BYTE: U8 = 0xA5u8
+
+/// PTZ motion instruction bit flags (byte 3 of 8-byte GB/T 28181 PTZ command).
+pub const PTZ_CMD_STOP: U8 = 0x00u8
+pub const PTZ_CMD_RIGHT: U8 = 0x01u8
+pub const PTZ_CMD_LEFT: U8 = 0x02u8
+pub const PTZ_CMD_DOWN: U8 = 0x04u8
+pub const PTZ_CMD_UP: U8 = 0x08u8
+pub const PTZ_CMD_ZOOM_OUT: U8 = 0x10u8
+pub const PTZ_CMD_ZOOM_IN: U8 = 0x20u8
+
+/// PTZ FI (Focus/Iris) and Preset instruction codes.
+pub const PTZ_CMD_FOCUS_FAR: U8 = 0x41u8
+pub const PTZ_CMD_FOCUS_NEAR: U8 = 0x42u8
+pub const PTZ_CMD_IRIS_OUT: U8 = 0x44u8
+pub const PTZ_CMD_IRIS_IN: U8 = 0x48u8
+pub const PTZ_CMD_SET_PRESET: U8 = 0x81u8
+pub const PTZ_CMD_CALL_PRESET: U8 = 0x82u8
+pub const PTZ_CMD_DEL_PRESET: U8 = 0x83u8
+
+/// Parsed 8-byte GB/T 28181 Appendix A PTZ control command.
+pub struct PtzCommand {
+	/// 4-bit version nibble (default `0`).
+	pub version: U8 = 0u8
+	/// 12-bit device address (`0..4095`).
+	pub address: U16 = 1u16
+	/// Byte 3 instruction opcode / pan-tilt-zoom bitmask.
+	pub instruction: U8 = 0u8
+	/// Byte 4 data1 (pan speed `0..255` / focus speed / preset group).
+	pub data1: U8 = 0u8
+	/// Byte 5 data2 (tilt speed `0..255` / iris speed / preset index).
+	pub data2: U8 = 0u8
+	/// High 4 bits of byte 6 (zoom speed `0..15`).
+	pub zoomSpeed: U8 = 0u8
+}
+
+def PtzCommand: Eq {
+	pub fun Eq(self, other: PtzCommand) -> Bool {
+		self.version == other.version && self.address == other.address &&
+			self.instruction == other.instruction && self.data1 == other.data1 &&
+			self.data2 == other.data2 && self.zoomSpeed == other.zoomSpeed
+	}
+}
+
+def PtzCommand {
+	/// Creates a PTZ pan/tilt/zoom movement command.
+	pub fun Move(address: U16, instruction: U8, panSpeed: U8, tiltSpeed: U8, zoomSpeed: U8) -> PtzCommand {
+		PtzCommand{
+			version: 0u8
+			address: address
+			instruction: instruction
+			data1: panSpeed
+			data2: tiltSpeed
+			zoomSpeed: zoomSpeed
+		}
+	}
+
+	/// Creates a PTZ stop command.
+	pub fun Stop(address: U16) -> PtzCommand {
+		PtzCommand{
+			version: 0u8
+			address: address
+			instruction: PTZ_CMD_STOP
+			data1: 0u8
+			data2: 0u8
+			zoomSpeed: 0u8
+		}
+	}
+
+	/// Creates a preset command (`PTZ_CMD_SET_PRESET`, `PTZ_CMD_CALL_PRESET`, or `PTZ_CMD_DEL_PRESET`).
+	pub fun Preset(address: U16, presetOp: U8, presetNo: U8) -> PtzCommand {
+		PtzCommand{
+			version: 0u8
+			address: address
+			instruction: presetOp
+			data1: 0u8
+			data2: presetNo
+			zoomSpeed: 0u8
+		}
+	}
+
+	/// Encodes this PTZ command into its exact 8-byte wire format with byte-1 check nibble and byte-7 mod-256 checksum.
+	pub fun EncodeBytes(self) -> Array[U8, 8] ! GbError {
+		if self.version > 0x0Fu8 {
+			return .Err(GbError.New(.InvalidPtz, "ptz: version must be 0..15"))
+		}
+		if self.address > 0x0FFFu16 {
+			return .Err(GbError.New(.InvalidPtz, "ptz: address must be 12-bit (0..4095)"))
+		}
+		if self.zoomSpeed > 0x0Fu8 {
+			return .Err(GbError.New(.InvalidPtz, "ptz: zoomSpeed must be 4-bit (0..15)"))
+		}
+		let b0 = PTZ_SYNC_BYTE
+		let checkNibble = ((b0 >> 4u8) + (b0 & 0x0Fu8) + (self.version & 0x0Fu8) & 0x0Fu8) as U8
+		let b1 = ((self.version & 0x0Fu8) << 4u8) | checkNibble
+		let b2 = (self.address & 0x00FFu16) as U8
+		let b3 = self.instruction
+		let b4 = self.data1
+		let b5 = self.data2
+		let b6 = ((self.zoomSpeed & 0x0Fu8) << 4u8) | (((self.address >> 8u16) & 0x000Fu16) as U8)
+		let sum: U32 = b0 as U32 + b1 as U32 + b2 as U32 + b3 as U32 + b4 as U32 + b5 as U32 + b6 as U32
+		let b7 = (sum & 0xFFu32) as U8
+		.Ok([b0, b1, b2, b3, b4, b5, b6, b7])
+	}
+
+	/// Encodes this PTZ command into its canonical 16-character uppercase hex string for `<PTZCmd>`.
+	pub fun EncodeHex(self) -> String ! GbError {
+		let raw = try self.EncodeBytes()
+		.Ok(bytes.HexEncodeUpperSlice(raw.AsSlice()))
+	}
+
+	/// Strictly decodes an 8-byte GB/T 28181 PTZ command, validating sync byte `0xA5`, check nibble, and byte-7 checksum.
+	pub fun DecodeBytes(raw: Slice[U8]) -> PtzCommand ! GbError {
+		if raw.Len() != 8 {
+			return .Err(GbError.New(.InvalidPtz, "ptz: command must be exactly 8 bytes"))
+		}
+		let b0 = raw[0]
+		if b0 != PTZ_SYNC_BYTE {
+			return .Err(GbError.New(.InvalidPtz, "ptz: invalid sync byte (expected 0xA5)"))
+		}
+		let b1 = raw[1]
+		let version = (b1 >> 4u8) & 0x0Fu8
+		let gotCheckNibble = b1 & 0x0Fu8
+		let expCheckNibble = ((b0 >> 4u8) + (b0 & 0x0Fu8) + version & 0x0Fu8) as U8
+		if gotCheckNibble != expCheckNibble {
+			return .Err(GbError.New(.InvalidPtz, "ptz: header check nibble mismatch"))
+		}
+		let sum: U32 = raw[0] as U32 + raw[1] as U32 + raw[2] as U32 + raw[3] as U32 + raw[4] as U32 +
+			raw[5] as U32 + raw[6] as U32
+		let expChecksum = (sum & 0xFFu32) as U8
+		if raw[7] != expChecksum {
+			return .Err(GbError.New(.InvalidPtz, "ptz: byte-7 modulo-256 checksum mismatch"))
+		}
+		let addrLo = raw[2] as U16
+		let addrHi = (raw[6] & 0x0Fu8) as U16
+		let address = (addrHi << 8u16) | addrLo
+		let zoomSpeed = (raw[6] >> 4u8) & 0x0Fu8
+		.Ok(PtzCommand{
+			version: version
+			address: address
+			instruction: raw[3]
+			data1: raw[4]
+			data2: raw[5]
+			zoomSpeed: zoomSpeed
+		})
+	}
+
+	/// Strictly decodes a 16-character hexadecimal `<PTZCmd>` string.
+	pub fun DecodeHex(hexStr: String) -> PtzCommand ! GbError {
+		let trimmed = TrimAscii(hexStr)
+		if trimmed.Len() != 16 {
+			return .Err(GbError.New(.InvalidPtz, "ptz: hex command must be exactly 16 characters"))
+		}
+		let decoded = match bytes.HexDecode(trimmed) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(GbError.New(.InvalidPtz, "ptz: invalid hex: " + e.ToString()))
+		}
+		PtzCommand.DecodeBytes(decoded.AsSlice())
+	}
+}
+
+// --- MANSCDP Data Models ---
+
+/// Keepalive heartbeat notification (`<Notify><CmdType>Keepalive</CmdType>...`).
+pub struct KeepaliveNotify {
+	pub sn: U32
+	pub deviceId: String
+	pub status: String
+}
+
+/// Catalog query (`<Query><CmdType>Catalog</CmdType>...`).
+pub struct CatalogQuery {
+	pub sn: U32
+	pub deviceId: String
+}
+
+/// Single channel/camera entry inside a MANSCDP Catalog `DeviceList`.
+pub struct CatalogItem {
+	pub deviceId: String
+	pub name: String
+	pub manufacturer: String = ""
+	pub model: String = ""
+	pub owner: String = ""
+	pub civilCode: String = ""
+	pub address: String = ""
+	pub parental: String = "0"
+	pub parentId: String = ""
+	pub safetyWay: String = "0"
+	pub registerWay: String = "1"
+	pub secrecy: String = "0"
+	pub status: String = "ON"
+	pub longitude: String = ""
+	pub latitude: String = ""
+}
+
+/// Catalog response (`<Response><CmdType>Catalog</CmdType>...`).
+pub struct CatalogResponse {
+	pub sn: U32
+	pub deviceId: String
+	pub sumNum: I64
+	pub items: List[CatalogItem]
+}
+
+/// DeviceInfo query (`<Query><CmdType>DeviceInfo</CmdType>...`).
+pub struct DeviceInfoQuery {
+	pub sn: U32
+	pub deviceId: String
+}
+
+/// DeviceInfo response (`<Response><CmdType>DeviceInfo</CmdType>...`).
+pub struct DeviceInfoResponse {
+	pub sn: U32
+	pub deviceId: String
+	pub deviceName: String = ""
+	pub result: String = "OK"
+	pub manufacturer: String = ""
+	pub model: String = ""
+	pub firmware: String = ""
+	pub channel: I64 = 0
+}
+
+/// DeviceStatus query (`<Query><CmdType>DeviceStatus</CmdType>...`).
+pub struct DeviceStatusQuery {
+	pub sn: U32
+	pub deviceId: String
+}
+
+/// DeviceStatus response (`<Response><CmdType>DeviceStatus</CmdType>...`).
+pub struct DeviceStatusResponse {
+	pub sn: U32
+	pub deviceId: String
+	pub result: String = "OK"
+	pub online: String = "ONLINE"
+	pub status: String = "OK"
+	pub encode: String = "ON"
+	pub record: String = "OFF"
+	pub deviceTime: String = ""
+}
+
+/// Alarm notification (`<Notify><CmdType>Alarm</CmdType>...`).
+pub struct AlarmNotify {
+	pub sn: U32
+	pub deviceId: String
+	pub alarmPriority: String
+	pub alarmMethod: String
+	pub alarmTime: String
+	pub alarmDescription: String = ""
+	pub longitude: String = ""
+	pub latitude: String = ""
+}
+
+/// RecordInfo query (`<Query><CmdType>RecordInfo</CmdType>...`).
+pub struct RecordInfoQuery {
+	pub sn: U32
+	pub deviceId: String
+	pub startTime: String
+	pub endTime: String
+	pub recordType: String = "all"
+}
+
+/// Single recording item inside a MANSCDP RecordInfo response.
+pub struct RecordItem {
+	pub deviceId: String
+	pub name: String
+	pub filePath: String = ""
+	pub address: String = ""
+	pub startTime: String
+	pub endTime: String
+	pub secrecy: String = "0"
+	pub recordType: String = "time"
+}
+
+/// RecordInfo response (`<Response><CmdType>RecordInfo</CmdType>...`).
+pub struct RecordInfoResponse {
+	pub sn: U32
+	pub deviceId: String
+	pub name: String = ""
+	pub sumNum: I64
+	pub items: List[RecordItem]
+}
+
+/// DeviceControl PTZ command (`<Control><CmdType>DeviceControl</CmdType><PTZCmd>...</PTZCmd>`).
+pub struct DeviceControlPtz {
+	pub sn: U32
+	pub deviceId: String
+	pub ptz: PtzCommand
+	pub ptzHex: String
+}
+
+/// Discriminated union of parsed MANSCDP XML messages.
+pub enum ManscdpMessage {
+	Keepalive(KeepaliveNotify)
+	CatalogQuery(CatalogQuery)
+	CatalogResponse(CatalogResponse)
+	DeviceInfoQuery(DeviceInfoQuery)
+	DeviceInfoResponse(DeviceInfoResponse)
+	DeviceStatusQuery(DeviceStatusQuery)
+	DeviceStatusResponse(DeviceStatusResponse)
+	Alarm(AlarmNotify)
+	RecordInfoQuery(RecordInfoQuery)
+	RecordInfoResponse(RecordInfoResponse)
+	DeviceControlPtz(DeviceControlPtz)
+}
+
+// --- XML Writer Helpers (strictly delegating to `xml.XmlWriter`) ---
+
+fun MapXmlErr(e: xml.XmlError) -> GbError {
+	GbError.New(.InvalidXml, "manscdp-xml: " + e.ToString())
+}
+
+fun WriteTextElem(var w: xml.XmlWriter, tag: String, val: String) -> Unit ! GbError {
+	match w.StartElementNoAttrs(tag) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	if val.Len() > 0 {
+		match w.WriteText(val) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlErr(e))
+		}
+	}
+	match w.EndElementNamed(tag) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapXmlErr(e))
+	}
+}
+
+fun WriteOptTextElem(var w: xml.XmlWriter, tag: String, val: String) -> Unit ! GbError {
+	if val.Len() == 0 {
+		return .Ok(.())
+	}
+	WriteTextElem(var w, tag, val)
+}
+
+fun StartManscdpRoot(
+	var w: xml.XmlWriter,
+	rootTag: String,
+	cmdType: String,
+	sn: U32,
+	deviceId: String,
+) -> Unit ! GbError {
+	match w.WriteXmlDecl() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	match w.StartElementNoAttrs(rootTag) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	try WriteTextElem(var w, "CmdType", cmdType)
+	try WriteTextElem(var w, "SN", sn.ToString())
+	try WriteTextElem(var w, "DeviceID", deviceId)
+	.Ok(.())
+}
+
+fun FinishManscdpRoot(var w: xml.XmlWriter, rootTag: String) -> String ! GbError {
+	match w.EndElementNamed(rootTag) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	match w.Finish() {
+		.Ok(s) => .Ok(s)
+		.Err(e) => .Err(MapXmlErr(e))
+	}
+}
+
+/// Builds a MANSCDP Keepalive XML document using `xml.XmlWriter`.
+pub fun BuildKeepaliveXml(msg: KeepaliveNotify) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Notify", "Keepalive", msg.sn, msg.deviceId)
+	try WriteTextElem(var w, "Status", if msg.status.Len() > 0 {
+		msg.status
+	} else {
+		"OK"
+	})
+	FinishManscdpRoot(var w, "Notify")
+}
+
+/// Builds a MANSCDP Catalog query XML document using `xml.XmlWriter`.
+pub fun BuildCatalogQueryXml(q: CatalogQuery) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Query", "Catalog", q.sn, q.deviceId)
+	FinishManscdpRoot(var w, "Query")
+}
+
+/// Builds a MANSCDP Catalog response XML document using `xml.XmlWriter`.
+pub fun BuildCatalogResponseXml(resp: CatalogResponse) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Response", "Catalog", resp.sn, resp.deviceId)
+	let sumNum = if resp.sumNum > 0 {
+		resp.sumNum
+	} else {
+		resp.items.Len()
+	}
+	try WriteTextElem(var w, "SumNum", sumNum.ToString())
+	let listAttrs: List[xml.XmlAttribute] = [
+		xml.XmlAttribute{ name: "Num"; value: resp.items.Len().ToString() },
+	]
+	match w.StartElement("DeviceList", listAttrs) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	var i: I64 = 0
+	for i < resp.items.Len() {
+		let it = resp.items[i]
+		match w.StartElementNoAttrs("Item") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlErr(e))
+		}
+		try WriteTextElem(var w, "DeviceID", it.deviceId)
+		try WriteTextElem(var w, "Name", it.name)
+		try WriteOptTextElem(var w, "Manufacturer", it.manufacturer)
+		try WriteOptTextElem(var w, "Model", it.model)
+		try WriteOptTextElem(var w, "Owner", it.owner)
+		try WriteOptTextElem(var w, "CivilCode", it.civilCode)
+		try WriteOptTextElem(var w, "Address", it.address)
+		try WriteOptTextElem(var w, "Parental", it.parental)
+		try WriteOptTextElem(var w, "ParentID", it.parentId)
+		try WriteOptTextElem(var w, "SafetyWay", it.safetyWay)
+		try WriteOptTextElem(var w, "RegisterWay", it.registerWay)
+		try WriteOptTextElem(var w, "Secrecy", it.secrecy)
+		try WriteOptTextElem(var w, "Status", it.status)
+		try WriteOptTextElem(var w, "Longitude", it.longitude)
+		try WriteOptTextElem(var w, "Latitude", it.latitude)
+		match w.EndElementNamed("Item") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlErr(e))
+		}
+		i += 1
+	}
+	match w.EndElementNamed("DeviceList") {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	FinishManscdpRoot(var w, "Response")
+}
+
+/// Builds a MANSCDP DeviceInfo query XML document.
+pub fun BuildDeviceInfoQueryXml(q: DeviceInfoQuery) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Query", "DeviceInfo", q.sn, q.deviceId)
+	FinishManscdpRoot(var w, "Query")
+}
+
+/// Builds a MANSCDP DeviceInfo response XML document.
+pub fun BuildDeviceInfoResponseXml(r: DeviceInfoResponse) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Response", "DeviceInfo", r.sn, r.deviceId)
+	try WriteOptTextElem(var w, "DeviceName", r.deviceName)
+	try WriteTextElem(var w, "Result", r.result)
+	try WriteOptTextElem(var w, "Manufacturer", r.manufacturer)
+	try WriteOptTextElem(var w, "Model", r.model)
+	try WriteOptTextElem(var w, "Firmware", r.firmware)
+	if r.channel > 0 {
+		try WriteTextElem(var w, "Channel", r.channel.ToString())
+	}
+	FinishManscdpRoot(var w, "Response")
+}
+
+/// Builds a MANSCDP DeviceStatus query XML document.
+pub fun BuildDeviceStatusQueryXml(q: DeviceStatusQuery) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Query", "DeviceStatus", q.sn, q.deviceId)
+	FinishManscdpRoot(var w, "Query")
+}
+
+/// Builds a MANSCDP DeviceStatus response XML document.
+pub fun BuildDeviceStatusResponseXml(r: DeviceStatusResponse) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Response", "DeviceStatus", r.sn, r.deviceId)
+	try WriteTextElem(var w, "Result", r.result)
+	try WriteTextElem(var w, "Online", r.online)
+	try WriteTextElem(var w, "Status", r.status)
+	try WriteOptTextElem(var w, "Encode", r.encode)
+	try WriteOptTextElem(var w, "Record", r.record)
+	try WriteOptTextElem(var w, "DeviceTime", r.deviceTime)
+	FinishManscdpRoot(var w, "Response")
+}
+
+/// Builds a MANSCDP Alarm notify XML document.
+pub fun BuildAlarmNotifyXml(a: AlarmNotify) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Notify", "Alarm", a.sn, a.deviceId)
+	try WriteTextElem(var w, "AlarmPriority", a.alarmPriority)
+	try WriteTextElem(var w, "AlarmMethod", a.alarmMethod)
+	try WriteTextElem(var w, "AlarmTime", a.alarmTime)
+	try WriteOptTextElem(var w, "AlarmDescription", a.alarmDescription)
+	try WriteOptTextElem(var w, "Longitude", a.longitude)
+	try WriteOptTextElem(var w, "Latitude", a.latitude)
+	FinishManscdpRoot(var w, "Notify")
+}
+
+/// Builds a MANSCDP RecordInfo query XML document.
+pub fun BuildRecordInfoQueryXml(q: RecordInfoQuery) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Query", "RecordInfo", q.sn, q.deviceId)
+	try WriteTextElem(var w, "StartTime", q.startTime)
+	try WriteTextElem(var w, "EndTime", q.endTime)
+	try WriteOptTextElem(var w, "Type", q.recordType)
+	FinishManscdpRoot(var w, "Query")
+}
+
+/// Builds a MANSCDP RecordInfo response XML document.
+pub fun BuildRecordInfoResponseXml(r: RecordInfoResponse) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Response", "RecordInfo", r.sn, r.deviceId)
+	try WriteOptTextElem(var w, "Name", r.name)
+	let sumNum = if r.sumNum > 0 {
+		r.sumNum
+	} else {
+		r.items.Len()
+	}
+	try WriteTextElem(var w, "SumNum", sumNum.ToString())
+	let listAttrs: List[xml.XmlAttribute] = [
+		xml.XmlAttribute{ name: "Num"; value: r.items.Len().ToString() },
+	]
+	match w.StartElement("RecordList", listAttrs) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	var i: I64 = 0
+	for i < r.items.Len() {
+		let it = r.items[i]
+		match w.StartElementNoAttrs("Item") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlErr(e))
+		}
+		try WriteTextElem(var w, "DeviceID", it.deviceId)
+		try WriteTextElem(var w, "Name", it.name)
+		try WriteOptTextElem(var w, "FilePath", it.filePath)
+		try WriteOptTextElem(var w, "Address", it.address)
+		try WriteTextElem(var w, "StartTime", it.startTime)
+		try WriteTextElem(var w, "EndTime", it.endTime)
+		try WriteOptTextElem(var w, "Secrecy", it.secrecy)
+		try WriteOptTextElem(var w, "Type", it.recordType)
+		match w.EndElementNamed("Item") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlErr(e))
+		}
+		i += 1
+	}
+	match w.EndElementNamed("RecordList") {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	FinishManscdpRoot(var w, "Response")
+}
+
+/// Builds a MANSCDP `DeviceControl` PTZ XML document, encoding `ptz` with validated checksum.
+pub fun BuildDeviceControlPtzXml(sn: U32, deviceId: String, ptz: PtzCommand) -> String ! GbError {
+	let hexCmd = try ptz.EncodeHex()
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Control", "DeviceControl", sn, deviceId)
+	try WriteTextElem(var w, "PTZCmd", hexCmd)
+	FinishManscdpRoot(var w, "Control")
+}
+
+// --- XML Parser (strictly delegating to `xml.ParseWith` + `xml.XmlDoc`) ---
+
+fun ChildText(doc: xml.XmlDoc, parent: I32, tag: String) -> String {
+	match doc.FindChild(parent, tag) {
+		.Some(idx) => TrimAscii(doc.TextContent(idx))
+		.None => ""
+	}
+}
+
+fun RequiredChildText(doc: xml.XmlDoc, parent: I32, tag: String) -> String ! GbError {
+	let v = ChildText(doc, parent, tag)
+	if v.Len() == 0 {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <" + tag + ">"))
+	}
+	.Ok(v)
+}
+
+fun ParseSnElement(doc: xml.XmlDoc, root: I32) -> U32 ! GbError {
+	let s = try RequiredChildText(doc, root, "SN")
+	match ParseU64Strict(s) {
+		.Some(v) => if v <= 4294967295u64 {
+			.Ok(v as U32)
+		} else {
+			.Err(GbError.New(.InvalidXml, "manscdp: SN exceeds U32"))
+		}
+		.None => .Err(GbError.New(.InvalidXml, "manscdp: invalid SN integer"))
+	}
+}
+
+/// Parses and validates a GB/T 28181 MANSCDP XML document using `xml.ParseWith`.
+///
+/// Rejects XXE (`<!DOCTYPE`/`<!ENTITY`), malformed XML, missing required fields, and invalid PTZ checksums.
+pub fun ParseManscdpXml(input: String) -> ManscdpMessage ! GbError {
+	let doc = match xml.ParseWith(input, ManscdpXmlLimits()) {
+		.Ok(d) => d
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	let rootIdx = doc.RootIndex()
+	let rootNode = match doc.NodeAt(rootIdx) {
+		.Some(n) => n
+		.None => return .Err(GbError.New(.InvalidXml, "manscdp: missing root element"))
+	}
+	let rootName = rootNode.name
+	let cmdType = try RequiredChildText(doc, rootIdx, "CmdType")
+	let sn = try ParseSnElement(doc, rootIdx)
+	let deviceId = try RequiredChildText(doc, rootIdx, "DeviceID")
+
+	if rootName == "Notify" && cmdType == "Keepalive" {
+		let status = ChildText(doc, rootIdx, "Status")
+		return .Ok(.Keepalive(KeepaliveNotify{
+			sn: sn
+			deviceId: deviceId
+			status: if status.Len() > 0 { status } else { "OK" }
+		}))
+	}
+	if rootName == "Query" && cmdType == "Catalog" {
+		return .Ok(.CatalogQuery(CatalogQuery{ sn: sn; deviceId: deviceId }))
+	}
+	if rootName == "Response" && cmdType == "Catalog" {
+		let sumStr = ChildText(doc, rootIdx, "SumNum")
+		let sumNum = match ParseI64Strict(sumStr) {
+			.Some(v) => v
+			.None => 0
+		}
+		let items = List[CatalogItem].New()
+		match doc.FindChild(rootIdx, "DeviceList") {
+			.Some(listIdx) => {
+				let itemNodes = doc.FindChildren(listIdx, "Item")
+				var i: I64 = 0
+				for i < itemNodes.Len() {
+					let itIdx = itemNodes[i]
+					let chId = try RequiredChildText(doc, itIdx, "DeviceID")
+					items.Push(CatalogItem{
+						deviceId: chId
+						name: ChildText(doc, itIdx, "Name")
+						manufacturer: ChildText(doc, itIdx, "Manufacturer")
+						model: ChildText(doc, itIdx, "Model")
+						owner: ChildText(doc, itIdx, "Owner")
+						civilCode: ChildText(doc, itIdx, "CivilCode")
+						address: ChildText(doc, itIdx, "Address")
+						parental: ChildText(doc, itIdx, "Parental")
+						parentId: ChildText(doc, itIdx, "ParentID")
+						safetyWay: ChildText(doc, itIdx, "SafetyWay")
+						registerWay: ChildText(doc, itIdx, "RegisterWay")
+						secrecy: ChildText(doc, itIdx, "Secrecy")
+						status: ChildText(doc, itIdx, "Status")
+						longitude: ChildText(doc, itIdx, "Longitude")
+						latitude: ChildText(doc, itIdx, "Latitude")
+					})
+					i += 1
+				}
+			}
+			.None => {}
+		}
+		return .Ok(.CatalogResponse(CatalogResponse{
+			sn: sn
+			deviceId: deviceId
+			sumNum: sumNum
+			items: items
+		}))
+	}
+	if rootName == "Query" && cmdType == "DeviceInfo" {
+		return .Ok(.DeviceInfoQuery(DeviceInfoQuery{ sn: sn; deviceId: deviceId }))
+	}
+	if rootName == "Response" && cmdType == "DeviceInfo" {
+		let chStr = ChildText(doc, rootIdx, "Channel")
+		let chNum = match ParseI64Strict(chStr) {
+			.Some(v) => v
+			.None => 0
+		}
+		return .Ok(.DeviceInfoResponse(DeviceInfoResponse{
+			sn: sn
+			deviceId: deviceId
+			deviceName: ChildText(doc, rootIdx, "DeviceName")
+			result: ChildText(doc, rootIdx, "Result")
+			manufacturer: ChildText(doc, rootIdx, "Manufacturer")
+			model: ChildText(doc, rootIdx, "Model")
+			firmware: ChildText(doc, rootIdx, "Firmware")
+			channel: chNum
+		}))
+	}
+	if rootName == "Query" && cmdType == "DeviceStatus" {
+		return .Ok(.DeviceStatusQuery(DeviceStatusQuery{ sn: sn; deviceId: deviceId }))
+	}
+	if rootName == "Response" && cmdType == "DeviceStatus" {
+		return .Ok(.DeviceStatusResponse(DeviceStatusResponse{
+			sn: sn
+			deviceId: deviceId
+			result: ChildText(doc, rootIdx, "Result")
+			online: ChildText(doc, rootIdx, "Online")
+			status: ChildText(doc, rootIdx, "Status")
+			encode: ChildText(doc, rootIdx, "Encode")
+			record: ChildText(doc, rootIdx, "Record")
+			deviceTime: ChildText(doc, rootIdx, "DeviceTime")
+		}))
+	}
+	if rootName == "Notify" && cmdType == "Alarm" {
+		return .Ok(.Alarm(AlarmNotify{
+			sn: sn
+			deviceId: deviceId
+			alarmPriority: ChildText(doc, rootIdx, "AlarmPriority")
+			alarmMethod: ChildText(doc, rootIdx, "AlarmMethod")
+			alarmTime: ChildText(doc, rootIdx, "AlarmTime")
+			alarmDescription: ChildText(doc, rootIdx, "AlarmDescription")
+			longitude: ChildText(doc, rootIdx, "Longitude")
+			latitude: ChildText(doc, rootIdx, "Latitude")
+		}))
+	}
+	if rootName == "Query" && cmdType == "RecordInfo" {
+		return .Ok(.RecordInfoQuery(RecordInfoQuery{
+			sn: sn
+			deviceId: deviceId
+			startTime: try RequiredChildText(doc, rootIdx, "StartTime")
+			endTime: try RequiredChildText(doc, rootIdx, "EndTime")
+			recordType: ChildText(doc, rootIdx, "Type")
+		}))
+	}
+	if rootName == "Response" && cmdType == "RecordInfo" {
+		let sumStr = ChildText(doc, rootIdx, "SumNum")
+		let sumNum = match ParseI64Strict(sumStr) {
+			.Some(v) => v
+			.None => 0
+		}
+		let items = List[RecordItem].New()
+		match doc.FindChild(rootIdx, "RecordList") {
+			.Some(listIdx) => {
+				let itemNodes = doc.FindChildren(listIdx, "Item")
+				var i: I64 = 0
+				for i < itemNodes.Len() {
+					let itIdx = itemNodes[i]
+					items.Push(RecordItem{
+						deviceId: try RequiredChildText(doc, itIdx, "DeviceID")
+						name: ChildText(doc, itIdx, "Name")
+						filePath: ChildText(doc, itIdx, "FilePath")
+						address: ChildText(doc, itIdx, "Address")
+						startTime: ChildText(doc, itIdx, "StartTime")
+						endTime: ChildText(doc, itIdx, "EndTime")
+						secrecy: ChildText(doc, itIdx, "Secrecy")
+						recordType: ChildText(doc, itIdx, "Type")
+					})
+					i += 1
+				}
+			}
+			.None => {}
+		}
+		return .Ok(.RecordInfoResponse(RecordInfoResponse{
+			sn: sn
+			deviceId: deviceId
+			name: ChildText(doc, rootIdx, "Name")
+			sumNum: sumNum
+			items: items
+		}))
+	}
+	if rootName == "Control" && cmdType == "DeviceControl" {
+		let ptzHex = try RequiredChildText(doc, rootIdx, "PTZCmd")
+		let ptz = try PtzCommand.DecodeHex(ptzHex)
+		return .Ok(.DeviceControlPtz(DeviceControlPtz{
+			sn: sn
+			deviceId: deviceId
+			ptz: ptz
+			ptzHex: bytes.AsciiUpper(ptzHex)
+		}))
+	}
+	.Err(GbError.New(.InvalidXml, "manscdp: unsupported message <" + rootName + "> CmdType=" + cmdType))
+}

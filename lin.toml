@@ -1,0 +1,18 @@
+[package]
+name = "gb28181"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+description = "Pure-Lin GB/T 28181-2016/2022 & GB 35114 video surveillance signaling and media protocol library: Sans-IO SIP core, MD5/SHA-256/SM3 Digest auth with replay guard, MANSCDP XML & 8-byte PTZ codec, GB28181 SDP, RFC 4571 & MPEG-PS over RTP muxer/demuxer, and smart-socket TCP/TLS/TLCP transport."
+description_zh = "纯 Lin 实现的 GB/T 28181-2016/2022 与 GB 35114 视频监控信令与媒体协议库：Sans-IO SIP 信令核、支持 MD5/SHA-256/国密 SM3 与防重放的 Digest 认证、MANSCDP XML 与 8 字节 PTZ 编解码、GB28181 SDP、RFC 4571 与 MPEG-PS over RTP 复用/解复用及 smart-socket TCP/TLS/TLCP 传输适配器。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/asn1" = "^0.1.3"
+"lin-community/bytes" = "^0.3.6"
+"lin-community/gm" = "^0.3.1"
+"lin-community/rtsp" = "^0.1.0"
+"lin-community/smart-socket" = "^0.2.3"
+"lin-community/tlcp" = "^0.1.4"
+"lin-community/tls" = "^0.5.0"
+"lin-community/xml" = "^0.1.3"

@@ -1,0 +1,355 @@
+//! Full loopback E2E tests over `smart-socket` (`HAS_NET`):
+//! SIP Register (401 -> SM3 Digest 200 + replay rejection) -> Keepalive -> Catalog ->
+//! Invite/SDP -> ACK -> RFC 4571 RTP-over-TCP MPEG-PS stream demux -> Bye,
+//! plus `tls` (TLS 1.3) and `tlcp` (TLCP 1.1) transport hook validation.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import bytes
+import smart_socket
+import std.testing
+import tlcp
+import tls
+
+@Test
+fun TestLoopbackE2eSipRegisterKeepaliveCatalogInvitePsRtpDemuxBye(t: ^testing.Test) {
+	let devId = "34020000001320000001"
+	let chId = "34020000001310000001"
+	let srvId = "34020000002000000001"
+	let domain = "3402000000"
+	let password = "Gb28181!Loopback2022"
+	let ssrc10 = "0200000007"
+	let ssrcNum = 200000007u32
+
+	// 1. Start RFC 4571 RTP-over-TCP media receiver (`GbRtpTcpReceiver` on `smart-socket`)
+	let demuxMu = Mutex[PsDemuxer].New(PsDemuxer.New())
+	demuxMu.With { d => (*d).WithExpectedSsrc(ssrcNum) }
+	let receivedFrames = Channel[ElementaryFrame].New(16)
+	var rtpRecv = GbRtpTcpReceiver.New(MAX_RFC4571_PACKET_BYTES, .Plain) { _sess, pkt =>
+		let raw = match EncodeRtpPsPacket(pkt) {
+			.Ok(b) => b
+			.Err(_) => return
+		}
+		let out = List[ElementaryFrame].New()
+		demuxMu.With { d =>
+			_ = (*d).FeedRtpPacket(raw.AsSlice(), out)
+		}
+		var i: I64 = 0
+		for i < out.Len() {
+			_ = receivedFrames.TrySend(out[i])
+			i += 1
+		}
+	}
+	_ = t.AssertOk(rtpRecv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(rtpRecv.Start())
+	defer {
+		rtpRecv.Shutdown()
+	}
+	let rtpPort = rtpRecv.Port()
+
+	// 2. Start SIP/TCP platform server (`GbSipTcpServer` on `smart-socket`)
+	let srvCfg = GbServerConfig{
+		serverId: srvId
+		domain: domain
+		realm: domain
+		host: "127.0.0.1"
+		port: 5060u16
+		defaultPassword: password
+		digestAlgorithm: .Sm3
+	}
+	let gbSrvMu = Mutex[GbServer].New(GbServer.New(srvCfg, "loopback-e2e-nonce-key"))
+	let srvToDevSess = Mutex[?smart_socket.Session].New(.None)
+	let srvGotResp = Channel[SipResponse].New(8)
+
+	var sipSrv = GbSipTcpServer.New(SipLimits.Default(), .Plain) { sess, msg =>
+		srvToDevSess.Set(.Some(sess))
+		match msg {
+			.Request(req) => {
+				let respRes = gbSrvMu.With { s => (*s).HandleRequest(req, sess.RemoteAddr(), 1700000100) }
+				match respRes {
+					.Ok(resp) => {
+						_ = SendSipOnSession(sess, .Response(resp))
+					}
+					.Err(_) => {}
+				}
+			}
+			.Response(resp) => {
+				_ = srvGotResp.TrySend(resp)
+			}
+		}
+	}
+	_ = t.AssertOk(sipSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(sipSrv.Start())
+	defer {
+		sipSrv.Shutdown()
+	}
+	let sipPort = sipSrv.Port()
+
+	// 3. Connect GB/T 28181 device client over `smart-socket` `QuickClient[SipMessage]`
+	let devGotResp = Channel[SipResponse].New(16)
+	let devGotReq = Channel[SipRequest].New(16)
+	let sipProto = SipTcpProtocol(SipLimits.Default())
+	let devProc = smart_socket.MessageProcessor[SipMessage].FromHandler { _s, msg =>
+		match msg {
+			.Response(r) => {
+				_ = devGotResp.TrySend(r)
+			}
+			.Request(r) => {
+				_ = devGotReq.TrySend(r)
+			}
+		}
+	}
+	var sipClient = smart_socket.QuickClient[SipMessage].New(sipProto, devProc)
+	let devSess = t.AssertOk(sipClient.Connect("127.0.0.1:" + sipPort.ToString()))
+	defer {
+		sipClient.Close()
+	}
+
+	var devUac = GbDeviceClient.New(devId, srvId, domain, password, "127.0.0.1", 25060u16, "127.0.0.1", sipPort)
+
+	// Step A: Unauthenticated REGISTER -> 401 Unauthorized (SM3 challenge)
+	let reg1 = devUac.BuildRegister(3600, "e2e-reg-1")
+	_ = t.AssertOk(SendSipOnSession(devSess, .Request(reg1)))
+	let resp401 = match devGotResp.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("timeout waiting for 401 Unauthorized")
+			return
+		}
+	}
+	t.Equal(resp401.statusCode, 401u16)
+
+	// Step B: Authenticated REGISTER (SM3 Digest) -> 200 OK
+	let reg2 = t.AssertOk(devUac.BuildRegisterWithAuth(resp401, 3600, "e2e-reg-1", "e2e-cnonce-01"))
+	_ = t.AssertOk(SendSipOnSession(devSess, .Request(reg2)))
+	let resp200 = match devGotResp.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("timeout waiting for 200 OK on REGISTER")
+			return
+		}
+	}
+	t.Equal(resp200.statusCode, 200u16)
+
+	// Step B2: Replay of exact same REGISTER (nc=00000001) -> 403 Forbidden
+	_ = t.AssertOk(SendSipOnSession(devSess, .Request(reg2)))
+	let respReplay = match devGotResp.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("timeout waiting for 403 replay rejection")
+			return
+		}
+	}
+	t.Equal(respReplay.statusCode, 403u16)
+
+	// Step C: Keepalive heartbeat -> 200 OK
+	let kaReq = t.AssertOk(devUac.BuildKeepalive(1u32))
+	_ = t.AssertOk(SendSipOnSession(devSess, .Request(kaReq)))
+	let kaResp = match devGotResp.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("timeout waiting for Keepalive 200 OK")
+			return
+		}
+	}
+	t.Equal(kaResp.statusCode, 200u16)
+
+	// Step D: Server sends Catalog Query -> Device replies 200 OK + Catalog Response -> Server stores channel
+	let srvSess = match srvToDevSess.Get() {
+		.Some(s) => s
+		.None => {
+			t.Fail("server did not capture device session")
+			return
+		}
+	}
+	let catQueryReq = t.AssertOk(gbSrvMu.With { s => (*s).BuildCatalogQueryRequest(devId, 11u32) })
+	_ = t.AssertOk(SendSipOnSession(srvSess, .Request(catQueryReq)))
+	let devSawCatQ = match devGotReq.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("device did not receive Catalog Query")
+			return
+		}
+	}
+	t.Equal(devSawCatQ.method, SipMethod.Message)
+	_ = t.AssertOk(SendSipOnSession(devSess, .Response(SipResponse.FromRequest(devSawCatQ, 200u16, "OK"))))
+	_ = srvGotResp.RecvTimeoutMs(3000)
+
+	let catRespReq = t.AssertOk(devUac.BuildCatalogResponse(11u32, [
+		CatalogItem{
+			deviceId: chId
+			name: "Perimeter Dome 01"
+			manufacturer: "LinVision"
+			model: "LV-8MP"
+			status: "ON"
+		},
+	]))
+	_ = t.AssertOk(SendSipOnSession(devSess, .Request(catRespReq)))
+	let catAckResp = match devGotResp.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("timeout waiting for Catalog Response 200 OK")
+			return
+		}
+	}
+	t.Equal(catAckResp.statusCode, 200u16)
+	let storedChannels = gbSrvMu.With { s => (*s).ListChannels(devId) }
+	t.Equal(storedChannels.Len(), 1)
+	t.Equal(storedChannels[0].deviceId, chId)
+
+	// Step E: Server sends INVITE with TCP passive SDP pointing to rtpPort -> Device sends 200 OK -> Server sends ACK
+	let invSdp = GbSdp{
+		deviceId: chId
+		sessionType: .Play
+		ip: "127.0.0.1"
+		port: rtpPort
+		transport: .TcpPassive
+		direction: "recvonly"
+		ssrc10: ssrc10
+		formatDesc: "v/2/4/25/1/4000a/1/8/1"
+	}
+	let invReq = t.AssertOk(gbSrvMu.With { s => (*s).BuildInviteRequest(devId, chId, invSdp) })
+	let invCallId = invReq.CallId()
+	_ = t.AssertOk(SendSipOnSession(srvSess, .Request(invReq)))
+
+	let devSawInv = match devGotReq.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("device did not receive INVITE")
+			return
+		}
+	}
+	t.Equal(devSawInv.method, SipMethod.Invite)
+	let invAns = t.AssertOk(devUac.BuildInviteAnswer(devSawInv, 35000u16))
+	_ = t.AssertOk(SendSipOnSession(devSess, .Response(invAns)))
+
+	let srvSawInvOk = match srvGotResp.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("server did not receive INVITE 200 OK")
+			return
+		}
+	}
+	t.Equal(srvSawInvOk.statusCode, 200u16)
+	let ackReq = t.AssertOk(gbSrvMu.With { s => (*s).HandleInviteOk(srvSawInvOk) })
+	_ = t.AssertOk(SendSipOnSession(srvSess, .Request(ackReq)))
+	let devSawAck = match devGotReq.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("device did not receive ACK")
+			return
+		}
+	}
+	t.Equal(devSawAck.method, SipMethod.Ack)
+
+	// Step F: Device streams MPEG-PS over RFC 4571 RTP/TCP to rtpPort -> Receiver demuxes exact H.264 + G.711A frames
+	let rtpProto = RtpTcpProtocol(MAX_RFC4571_PACKET_BYTES)
+	let rtpClientProc = smart_socket.MessageProcessor[RtpPsPacket].FromHandler { _s, _p => }
+	var rtpClient = smart_socket.QuickClient[RtpPsPacket].New(rtpProto, rtpClientProc)
+	let mediaSess = t.AssertOk(rtpClient.Connect("127.0.0.1:" + rtpPort.ToString()))
+	defer {
+		rtpClient.Close()
+	}
+
+	let idrPayload = List[U8].WithCapacity(2048)
+	idrPayload.AppendSlice([0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x65u8])
+	var j: I64 = 0
+	for j < 2043 {
+		idrPayload.Push((j * 7 & 0xFF) as U8)
+		j += 1
+	}
+	let audioPayload = List[U8].WithCapacity(64)
+	audioPayload.AppendSlice("G711A-LOOPBACK-VOICE-PACKET".Bytes())
+
+	let psFrame1 = t.AssertOk(MuxElementaryToPs(.H264, .G711A, true, true, true, 90000u64, idrPayload.AsSlice()))
+	let psFrame2 = t.AssertOk(MuxElementaryToPs(.H264, .G711A, true, false, false, 93600u64, audioPayload.AsSlice()))
+
+	let rtpList1 = t.AssertOk(PacketizePsToRtp(psFrame1.AsSlice(), ssrcNum, 1u16, 90000u32, RTP_PT_PS, 1000))
+	let rtpList2 = t.AssertOk(PacketizePsToRtp(psFrame2.AsSlice(), ssrcNum, (1 + rtpList1.Len()) as U16, 93600u32, RTP_PT_PS, 1000))
+
+	var ri: I64 = 0
+	for ri < rtpList1.Len() {
+		let pkt = t.AssertOk(DecodeRtpPsPacket(rtpList1[ri].AsSlice()))
+		_ = t.AssertOk(SendRtpOnSession(mediaSess, pkt))
+		ri += 1
+	}
+	ri = 0
+	for ri < rtpList2.Len() {
+		let pkt = t.AssertOk(DecodeRtpPsPacket(rtpList2[ri].AsSlice()))
+		_ = t.AssertOk(SendRtpOnSession(mediaSess, pkt))
+		ri += 1
+	}
+	_ = t.AssertOk(mediaSess.Flush(3000))
+
+	let gotVideo = match receivedFrames.RecvTimeoutMs(3000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("timeout waiting for demuxed H.264 frame")
+			return
+		}
+	}
+	t.Equal(gotVideo.codec, ElementaryCodec.H264)
+	t.Assert(gotVideo.isKeyframe)
+	t.Equal(gotVideo.pts, 90000u64)
+	t.Equal(bytes.HexEncode(gotVideo.data), bytes.HexEncode(idrPayload))
+
+	let gotAudio = match receivedFrames.RecvTimeoutMs(3000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("timeout waiting for demuxed G.711A frame")
+			return
+		}
+	}
+	t.Equal(gotAudio.codec, ElementaryCodec.G711A)
+	t.Equal(gotAudio.pts, 93600u64)
+	t.Equal(String.FromBytes(gotAudio.data.AsSlice()), "G711A-LOOPBACK-VOICE-PACKET")
+
+	// Step G: Server sends BYE -> Device replies 200 OK -> Dialog marked Terminated
+	let byeReq = t.AssertOk(gbSrvMu.With { s => (*s).BuildByeRequest(invCallId) })
+	_ = t.AssertOk(SendSipOnSession(srvSess, .Request(byeReq)))
+	let devSawBye = match devGotReq.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("device did not receive BYE")
+			return
+		}
+	}
+	t.Equal(devSawBye.method, SipMethod.Bye)
+	_ = t.AssertOk(SendSipOnSession(devSess, .Response(SipResponse.FromRequest(devSawBye, 200u16, "OK"))))
+	let srvSawByeOk = match srvGotResp.RecvTimeoutMs(3000) {
+		.Ok(r) => r
+		_ => {
+			t.Fail("server did not receive BYE 200 OK")
+			return
+		}
+	}
+	t.Equal(srvSawByeOk.statusCode, 200u16)
+	match gbSrvMu.With(s => (*s).GetDialog(invCallId)) {
+		.Some(dlg) => t.Equal(dlg.state, MediaDialogState.Terminated)
+		.None => t.Fail("expected terminated dialog record")
+	}
+}
+
+@Test
+fun TestTlsAndTlcpTransportSecurityHooksConstructCleanly(t: ^testing.Test) {
+	// Verify TLS 1.3 and TLCP 1.1 server configs wire into `GbSipTcpServer` without duplicating stacks
+	let tlsCfg = tls.TlsServerConfig{
+		certChainDer: []
+		ed25519Seed: []
+		alpnProtocols: ["sip"]
+		cipherSuites: [.TlsAes128GcmSha256]
+		enablePostQuantum: false
+		readTimeoutMs: 5000
+		writeTimeoutMs: 5000
+	}
+	var tlsSrv = GbSipTcpServer.New(SipLimits.Default(), .Tls13(tlsCfg)) { _s, _m => }
+	_ = t.AssertOk(tlsSrv.Listen("127.0.0.1", 0u16))
+	t.Assert(tlsSrv.Port() > 0u16)
+	tlsSrv.Shutdown()
+
+	let tlcpCfg = tlcp.TlcpServerConfig.Default()
+	var tlcpSrv = GbSipTcpServer.New(SipLimits.Default(), .Tlcp11(tlcpCfg)) { _s, _m => }
+	_ = t.AssertOk(tlcpSrv.Listen("127.0.0.1", 0u16))
+	t.Assert(tlcpSrv.Port() > 0u16)
+	tlcpSrv.Shutdown()
+}

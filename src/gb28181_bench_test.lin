@@ -1,0 +1,139 @@
+//! Performance benchmarks for `gb28181` core hot paths.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchSipRequestParse(b: ^testing.Bench) {
+	var req = SipRequest.New(.Register, "sip:34020000002000000001@3402000000")
+	req.AddHeader("Via", "SIP/2.0/TCP 192.168.1.20:5060;rport;branch=z9hG4bK-bench-1")
+	req.AddHeader("From", "<sip:34020000001320000001@3402000000>;tag=dev-1")
+	req.AddHeader("To", "<sip:34020000001320000001@3402000000>")
+	req.AddHeader("Call-ID", "bench-reg-1@192.168.1.20")
+	req.AddHeader("CSeq", "2 REGISTER")
+	req.AddHeader("Contact", "<sip:34020000001320000001@192.168.1.20:5060>")
+	req.AddHeader("Expires", "3600")
+	let wire = match req.Encode() {
+		.Ok(bs) => bs
+		.Err(_) => return
+	}
+	let sl = wire.AsSlice()
+	let limits = SipLimits.Default()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		let res = ParseSipMessageWithLimits(sl, limits)
+		match res {
+			.Ok(.Request(r)) => b.Keep(r.headers.Len())
+			_ => panic "sip parse failed"
+		}
+	}
+}
+
+@Bench
+fun BenchSm3DigestCompute(b: ^testing.Bench) {
+	b.Iter { =>
+		let res = ComputeDigestResponse(
+			"34020000001320000001",
+			"3402000000",
+			"Gb28181#Secret2022",
+			"REGISTER",
+			"sip:34020000002000000001@3402000000",
+			"0123456789abcdef0123456789abcdef",
+			"auth",
+			"00000001",
+			"cnonce-bench",
+			.Sm3,
+		)
+		match res {
+			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => panic "sm3 digest failed"
+		}
+	}
+}
+
+@Bench
+fun BenchManscdpCatalogXmlParse(b: ^testing.Bench) {
+	let xmlStr = match BuildCatalogResponseXml(CatalogResponse{
+		sn: 99u32
+		deviceId: "34020000001320000001"
+		sumNum: 2
+		items: [
+			CatalogItem{
+				deviceId: "34020000001310000001"
+				name: "Camera 01"
+				manufacturer: "LinVision"
+				model: "LV-4K"
+				status: "ON"
+			},
+			CatalogItem{
+				deviceId: "34020000001310000002"
+				name: "Camera 02"
+				manufacturer: "LinVision"
+				model: "LV-4K"
+				status: "ON"
+			},
+		]
+	}) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	b.SetBytes(xmlStr.Len())
+	b.Iter { =>
+		match ParseManscdpXml(xmlStr) {
+			.Ok(.CatalogResponse(c)) => b.Keep(c.items.Len())
+			_ => panic "manscdp xml parse failed"
+		}
+	}
+}
+
+@Bench
+fun BenchPtzCommandCodec(b: ^testing.Bench) {
+	let cmd = PtzCommand.Move(1u16, PTZ_CMD_RIGHT | PTZ_CMD_UP, 0x60u8, 0x40u8, 0x03u8)
+	b.SetBytes(8)
+	b.Iter { =>
+		match cmd.EncodeBytes() {
+			.Ok(raw) => {
+				match PtzCommand.DecodeBytes(raw.AsSlice()) {
+					.Ok(dec) => b.Keep(dec.address)
+					.Err(_) => panic "ptz decode failed"
+				}
+			}
+			.Err(_) => panic "ptz encode failed"
+		}
+	}
+}
+
+@Bench
+fun BenchMpegPsRtpDemux4K(b: ^testing.Bench) {
+	let frame = List[U8].WithCapacity(4096)
+	frame.AppendSlice([0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x65u8])
+	var k: I64 = 0
+	for k < 4091 {
+		frame.Push((k & 0xFF) as U8)
+		k += 1
+	}
+	let psBytes = match MuxElementaryToPs(.H264, .G711A, true, true, true, 90000u64, frame.AsSlice()) {
+		.Ok(bs) => bs
+		.Err(_) => return
+	}
+	let rtpPkts = match PacketizePsToRtp(psBytes.AsSlice(), 200000001u32, 1u16, 90000u32, RTP_PT_PS, 1400) {
+		.Ok(pkts) => pkts
+		.Err(_) => return
+	}
+	let out = List[ElementaryFrame].WithCapacity(4)
+	b.SetBytes(psBytes.Len())
+	b.Iter { =>
+		var demux = PsDemuxer.New()
+		out.Clear()
+		var pi: I64 = 0
+		for pi < rtpPkts.Len() {
+			match demux.FeedRtpPacket(rtpPkts[pi].AsSlice(), out) {
+				.Ok(_) => {}
+				.Err(_) => panic "ps demux failed"
+			}
+			pi += 1
+		}
+		b.Keep(out[0].data.Len())
+	}
+}

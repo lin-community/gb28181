@@ -1,0 +1,284 @@
+//! GB/T 28181 SDP builder & parser extending `rtsp.ParseSdp` / `rtsp.FormatSdp`.
+//!
+//! Adds strict GB/T 28181 semantics on top of `rtsp`'s RFC 4566 SDP engine:
+//! - 10-digit `y=` SSRC validation (0=live, 1=playback/download)
+//! - `f=` media format description field (GB/T 28181 Appendix F)
+//! - UDP (`RTP/AVP`) and TCP passive / active (`TCP/RTP/AVP`, `a=setup:passive|active`, `a=connection:new`)
+//! - Play / Playback / Download / Talk session types and download speed attribute
+
+import rtsp
+
+/// Media stream transport mode negotiated in GB/T 28181 INVITE SDP.
+pub enum GbMediaTransport {
+	Udp
+	TcpPassive
+	TcpActive
+}
+
+def GbMediaTransport: Eq, ToString {
+	pub fun Eq(self, other: GbMediaTransport) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Udp => "RTP/AVP"
+			.TcpPassive => "TCP/RTP/AVP(passive)"
+			.TcpActive => "TCP/RTP/AVP(active)"
+		}
+	}
+}
+
+/// GB/T 28181 SDP session type (`s=` line).
+pub enum GbSessionType {
+	Play
+	Playback
+	Download
+	Talk
+}
+
+def GbSessionType: Eq, ToString {
+	pub fun Eq(self, other: GbSessionType) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Play => "Play"
+			.Playback => "Playback"
+			.Download => "Download"
+			.Talk => "Talk"
+		}
+	}
+}
+
+/// Structured GB/T 28181 SDP description.
+pub struct GbSdp {
+	pub deviceId: String
+	pub sessionType: GbSessionType = .Play
+	pub ip: String
+	pub port: U16
+	pub transport: GbMediaTransport = .Udp
+	pub direction: String = "recvonly"
+	pub payloadType: U8 = RTP_PT_PS
+	pub encoding: String = "PS"
+	pub clockRate: U32 = RTP_CLOCK_PS
+	pub startTime: U64 = 0u64
+	pub endTime: U64 = 0u64
+	pub ssrc10: String = ""
+	pub formatDesc: String = ""
+	pub downloadSpeed: String = ""
+}
+
+/// Validates that `ssrc10` is a 10-digit numeric GB/T 28181 SSRC string.
+pub fun ValidateGbSsrc10(ssrc10: String) -> U32 ! GbError {
+	let b = ssrc10.Bytes()
+	if b.Len() != 10 {
+		return .Err(GbError.New(.InvalidSdp, "sdp: GB28181 y= SSRC must be exactly 10 digits"))
+	}
+	match ParseU64Strict(ssrc10) {
+		.Some(v) => if v <= 4294967295u64 {
+			.Ok(v as U32)
+		} else {
+			.Err(GbError.New(.InvalidSdp, "sdp: GB28181 y= SSRC exceeds 32-bit unsigned range"))
+		}
+		.None => .Err(GbError.New(.InvalidSdp, "sdp: GB28181 y= SSRC must be numeric"))
+	}
+}
+
+fun ExtractSdpFormatLine(rawSdp: String) -> String {
+	let b = rawSdp.Bytes()
+	let n = b.Len()
+	var off: I64 = 0
+	for off < n {
+		var end = off
+		for end < n && b[end] != b'\n' {
+			end += 1
+		}
+		var lineEnd = end
+		if lineEnd > off && b[lineEnd - 1] == b'\r' {
+			lineEnd -= 1
+		}
+		if lineEnd - off >= 2 && b[off] == b'f' && b[off + 1] == b'=' {
+			return String.FromBytes(b[off + 2..lineEnd])
+		}
+		off = if end < n { end + 1 } else { n }
+	}
+	""
+}
+
+fun ParseSessionType(s: String) -> GbSessionType {
+	if EqIgnoreCase(s, "Playback") {
+		return .Playback
+	}
+	if EqIgnoreCase(s, "Download") {
+		return .Download
+	}
+	if EqIgnoreCase(s, "Talk") {
+		return .Talk
+	}
+	.Play
+}
+
+/// Formats a `GbSdp` into CRLF-delimited GB/T 28181 SDP text via `rtsp.FormatSdp` + optional `f=`.
+pub fun BuildGbSdp(cfg: GbSdp) -> String ! GbError {
+	if cfg.deviceId.Len() == 0 || cfg.ip.Len() == 0 {
+		return .Err(GbError.New(.InvalidSdp, "sdp: deviceId and ip must not be empty"))
+	}
+	if HasCrlfOrNul(cfg.deviceId) || HasCrlfOrNul(cfg.ip) || HasCrlfOrNul(cfg.direction) ||
+			HasCrlfOrNul(cfg.formatDesc) || HasCrlfOrNul(cfg.downloadSpeed) {
+		return .Err(GbError.New(.HeaderInjection, "sdp: CRLF or NUL injection in GB28181 SDP field"))
+	}
+	if cfg.ssrc10.Len() > 0 {
+		_ = try ValidateGbSsrc10(cfg.ssrc10)
+	}
+	var sess = rtsp.SdpSession.New(cfg.deviceId + " 0 0 IN IP4 " + cfg.ip, cfg.sessionType.ToString())
+	sess.connection = "IN IP4 " + cfg.ip
+	sess.timing = cfg.startTime.ToString() + " " + cfg.endTime.ToString()
+	sess.ssrcTag = cfg.ssrc10
+
+	let protoStr = match cfg.transport {
+		.Udp => "RTP/AVP"
+		.TcpPassive => "TCP/RTP/AVP"
+		.TcpActive => "TCP/RTP/AVP"
+	}
+	let media = rtsp.SdpMedia.New("video", cfg.port, protoStr)
+	let ptStr = cfg.payloadType.ToString()
+	media.formats.Push(ptStr)
+	media.attrs.Push(rtsp.SdpAttribute{
+		name: "rtpmap"
+		value: ptStr + " " + cfg.encoding + "/" + cfg.clockRate.ToString()
+	})
+	if cfg.direction.Len() > 0 {
+		media.attrs.Push(rtsp.SdpAttribute{ name: cfg.direction; value: "" })
+	}
+	match cfg.transport {
+		.TcpPassive => {
+			media.attrs.Push(rtsp.SdpAttribute{ name: "setup"; value: "passive" })
+			media.attrs.Push(rtsp.SdpAttribute{ name: "connection"; value: "new" })
+		}
+		.TcpActive => {
+			media.attrs.Push(rtsp.SdpAttribute{ name: "setup"; value: "active" })
+			media.attrs.Push(rtsp.SdpAttribute{ name: "connection"; value: "new" })
+		}
+		.Udp => {}
+	}
+	if cfg.downloadSpeed.Len() > 0 {
+		media.attrs.Push(rtsp.SdpAttribute{ name: "downloadspeed"; value: cfg.downloadSpeed })
+	}
+	sess.media.Push(media)
+
+	let base = match rtsp.FormatSdp(sess) {
+		.Ok(text) => text
+		.Err(e) => return .Err(GbError.New(.InvalidSdp, "sdp: " + e.ToString()))
+	}
+	if cfg.formatDesc.Len() > 0 {
+		return .Ok(base + "f=" + cfg.formatDesc + "\r\n")
+	}
+	.Ok(base)
+}
+
+/// Parses a GB/T 28181 SDP document via `rtsp.ParseSdp` and extracts `y=`, `f=`, transport mode, and media info.
+pub fun ParseGbSdp(text: String) -> GbSdp ! GbError {
+	let sess = match rtsp.ParseSdp(text) {
+		.Ok(s) => s
+		.Err(e) => return .Err(GbError.New(.InvalidSdp, "sdp: " + e.ToString()))
+	}
+	if sess.media.Len() == 0 {
+		return .Err(GbError.New(.InvalidSdp, "sdp: missing m= media description"))
+	}
+	let originToks = SplitWsTokens(sess.origin)
+	let deviceId = if originToks.Len() > 0 {
+		originToks[0]
+	} else {
+		""
+	}
+	let connToks = SplitWsTokens(sess.connection)
+	let ip = if connToks.Len() >= 3 {
+		connToks[2]
+	} else if originToks.Len() >= 6 {
+		originToks[5]
+	} else {
+		""
+	}
+	if ip.Len() == 0 {
+		return .Err(GbError.New(.InvalidSdp, "sdp: missing connection IP"))
+	}
+
+	let timingToks = SplitWsTokens(sess.timing)
+	let startTime = if timingToks.Len() >= 1 {
+		match ParseU64Strict(timingToks[0]) {
+			.Some(v) => v
+			.None => 0u64
+		}
+	} else {
+		0u64
+	}
+	let endTime = if timingToks.Len() >= 2 {
+		match ParseU64Strict(timingToks[1]) {
+			.Some(v) => v
+			.None => 0u64
+		}
+	} else {
+		0u64
+	}
+
+	let m = sess.media[0]
+	var transport = GbMediaTransport.Udp
+	var setupVal = ""
+	var downloadSpeed = ""
+	var ai: I64 = 0
+	for ai < m.attrs.Len() {
+		let a = m.attrs[ai]
+		if EqIgnoreCase(a.name, "setup") {
+			setupVal = a.value
+		} else if EqIgnoreCase(a.name, "downloadspeed") {
+			downloadSpeed = a.value
+		}
+		ai += 1
+	}
+	if EqIgnoreCase(m.proto, "TCP/RTP/AVP") {
+		if EqIgnoreCase(setupVal, "active") {
+			transport = .TcpActive
+		} else {
+			transport = .TcpPassive
+		}
+	}
+
+	var pt = RTP_PT_PS
+	var encoding = "PS"
+	var clockRate = RTP_CLOCK_PS
+	if m.rtpMaps.Len() > 0 {
+		pt = m.rtpMaps[0].payloadType
+		encoding = m.rtpMaps[0].encoding
+		clockRate = m.rtpMaps[0].clockRate
+	} else if m.formats.Len() > 0 {
+		match ParseU64Strict(m.formats[0]) {
+			.Some(v) => if v <= 127u64 {
+				pt = v as U8
+			}
+			.None => {}
+		}
+	}
+
+	if sess.ssrcTag.Len() > 0 {
+		_ = try ValidateGbSsrc10(sess.ssrcTag)
+	}
+	let formatDesc = ExtractSdpFormatLine(text)
+	.Ok(GbSdp{
+		deviceId: deviceId
+		sessionType: ParseSessionType(sess.sessionName)
+		ip: ip
+		port: m.port
+		transport: transport
+		direction: m.direction
+		payloadType: pt
+		encoding: encoding
+		clockRate: clockRate
+		startTime: startTime
+		endTime: endTime
+		ssrc10: sess.ssrcTag
+		formatDesc: formatDesc
+		downloadSpeed: downloadSpeed
+	})
+}

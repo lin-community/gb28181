@@ -1,0 +1,733 @@
+//! Comprehensive Sans-IO unit, security, and adversarial tests for `gb28181`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import bytes
+import gm
+import std.testing
+
+fun BytesFromStr(s: String) -> List[U8] {
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s.Bytes())
+	out
+}
+
+@Test
+fun TestSipAllMethodsRoundTripAndCompactHeaders(t: ^testing.Test) {
+	let methods: List[SipMethod] = [
+		.Register, .Invite, .Ack, .Bye, .Message, .Subscribe, .Notify, .Cancel, .Options,
+	]
+	var i: I64 = 0
+	for i < methods.Len() {
+		let m = methods[i]
+		var req = SipRequest.New(m, "sip:34020000002000000001@3402000000")
+		req.AddHeader("Via", "SIP/2.0/TCP 192.168.1.10:5060;rport;branch=z9hG4bK-" + i.ToString())
+		req.AddHeader("From", "<sip:34020000001320000001@3402000000>;tag=tag" + i.ToString())
+		req.AddHeader("To", "<sip:34020000002000000001@3402000000>")
+		req.AddHeader("Call-ID", "call-" + i.ToString() + "@192.168.1.10")
+		req.AddHeader("CSeq", (i + 1).ToString() + " " + m.ToString())
+		req.AddHeader("Max-Forwards", "70")
+		if m == .Message {
+			req.AddHeader("Content-Type", CONTENT_TYPE_MANSCDP_XML)
+			req.body = "<Notify><CmdType>Keepalive</CmdType></Notify>"
+		}
+		let wire = t.AssertOk(req.Encode())
+		let parsed = t.AssertOk(ParseSipRequest(wire.AsSlice()))
+		t.Equal(parsed.method, m)
+		t.Equal(parsed.uri, req.uri)
+		t.Equal(parsed.CallId(), req.CallId())
+		t.Equal(parsed.body, req.body)
+		let cseq = t.AssertOk(parsed.CSeq())
+		t.Equal(cseq.seq, (i + 1) as U32)
+		t.Equal(cseq.method, m)
+		i += 1
+	}
+
+	// Compact RFC 3261 headers (v/f/t/i/m/c/l)
+	let compactWire = "MESSAGE sip:34020000002000000001@3402000000 SIP/2.0\r\nv: SIP/2.0/TCP 10.0.0.2:5060;branch=z9hG4bK1\r\nf: <sip:34020000001320000001@3402000000>;tag=1\r\nt: <sip:34020000002000000001@3402000000>\r\ni: compact-call-1\r\nCSeq: 5 MESSAGE\r\nl: 4\r\n\r\nTEST"
+	let parsedCompact = t.AssertOk(ParseSipRequest(compactWire.Bytes()))
+	t.Equal(parsedCompact.CallId(), "compact-call-1")
+	t.Equal(parsedCompact.body, "TEST")
+}
+
+@Test
+fun TestSipAdversarialFramingAndHeaderInjection(t: ^testing.Test) {
+	// 1. Bare LF rejection
+	let bareLf = "REGISTER sip:34020000002000000001@3402000000 SIP/2.0\nVia: SIP/2.0/TCP 10.0.0.1:5060\r\n\r\n"
+	let e1 = t.AssertErr(TryParseSipFrame(bareLf.Bytes(), SipLimits.Default()))
+	t.Equal(e1.kind, GbErrorKind.HeaderInjection)
+
+	// 2. NUL byte rejection
+	let nulBuf: List[U8] = [b'R', b'E', b'G', 0x00u8, b'\r', b'\n', b'\r', b'\n']
+	let e2 = t.AssertErr(TryParseSipFrame(nulBuf.AsSlice(), SipLimits.Default()))
+	t.Equal(e2.kind, GbErrorKind.HeaderInjection)
+
+	// 3. Conflicting duplicate Content-Length smuggling rejection
+	let dupCl = "MESSAGE sip:a@b SIP/2.0\r\nCall-ID: 1\r\nCSeq: 1 MESSAGE\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\nABCD1234"
+	let e3 = t.AssertErr(ParseSipRequest(dupCl.Bytes()))
+	t.Equal(e3.kind, GbErrorKind.HeaderInjection)
+
+	// 4. CRLF injection on encode
+	let badReq = SipRequest.New(.Register, "sip:a@b\r\nInjected: yes")
+	let e4 = t.AssertErr(badReq.Encode())
+	t.Equal(e4.kind, GbErrorKind.HeaderInjection)
+
+	var badHdr = SipRequest.New(.Register, "sip:a@b")
+	badHdr.AddHeader("From", "<sip:a@b>\r\nEvil: 1")
+	let e5 = t.AssertErr(badHdr.Encode())
+	t.Equal(e5.kind, GbErrorKind.HeaderInjection)
+
+	// 5. Tight header/body budget enforcement
+	let tinyLimits = SipLimits{
+		maxMessageBytes: 128
+		maxHeaderBytes: 64
+		maxHeaders: 3
+		maxBodyBytes: 32
+	}
+	let bigBody = "MESSAGE sip:a@b SIP/2.0\r\nContent-Length: 50\r\n\r\n"
+	let e6 = t.AssertErr(TryParseSipFrame(bigBody.Bytes(), tinyLimits))
+	t.Equal(e6.kind, GbErrorKind.LimitExceeded)
+
+	// 6. Sticky / coalesced two SIP frames in one buffer
+	var r1 = SipRequest.New(.Options, "sip:a@b")
+	r1.AddHeader("Call-ID", "c1")
+	r1.AddHeader("CSeq", "1 OPTIONS")
+	var r2 = SipResponse.New(200u16, "OK")
+	r2.AddHeader("Call-ID", "c1")
+	r2.AddHeader("CSeq", "1 OPTIONS")
+	let w1 = t.AssertOk(r1.Encode())
+	let w2 = t.AssertOk(r2.Encode())
+	let combined = List[U8].WithCapacity(w1.Len() + w2.Len())
+	combined.AppendSlice(w1.AsSlice())
+	combined.AppendSlice(w2.AsSlice())
+	let f1 = t.AssertOk(TryParseSipFrame(combined.AsSlice(), SipLimits.Default()))
+	match f1 {
+		.Complete(.Request(req), consumed1) => {
+			t.Equal(req.method, SipMethod.Options)
+			let f2 = t.AssertOk(TryParseSipFrame(combined.AsSlice()[consumed1..combined.Len()], SipLimits.Default()))
+			match f2 {
+				.Complete(.Response(resp), consumed2) => {
+					t.Equal(resp.statusCode, 200u16)
+					t.Equal(consumed1 + consumed2, combined.Len())
+				}
+				_ => t.Fail("expected second SIP response frame")
+			}
+		}
+		_ => t.Fail("expected first SIP request frame")
+	}
+}
+
+@Test
+fun TestDigestAuthMd5Sha256Sm3AndReplayExpiryProtection(t: ^testing.Test) {
+	// RFC 1321 MD5 known-answer test vectors
+	t.Equal(DigestHexString(.Md5, ""), "d41d8cd98f00b204e9800998ecf8427e")
+	t.Equal(DigestHexString(.Md5, "abc"), "900150983cd24fb0d6963f7d28e17f72")
+	t.Equal(DigestHexString(.Md5, "message digest"), "f96b697d7cb7938d525a2f31aaf161d0")
+
+	// GB/T 0004-2012 SM3 known-answer vector via `gm`
+	t.Equal(DigestHexString(.Sm3, "abc"), "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0")
+
+	// Test all 3 algorithms (MD5, SHA-256, GB/T 28181-2022 SM3) with DigestNonceStore
+	let algs: List[DigestAlgorithm] = [.Md5, .Sha256, .Sm3]
+	var store = DigestNonceStore.New("gb28181-master-secret", 60, 128)
+	let uri = "sip:34020000002000000001@3402000000"
+	let user = "34020000001320000001"
+	let pass = "Gb28181#Secret2022"
+	var ai: I64 = 0
+	for ai < algs.Len() {
+		let alg = algs[ai]
+		let ch = t.AssertOk(store.IssueChallenge("3402000000", alg, true, 1000))
+		let www = t.AssertOk(FormatDigestChallenge(ch))
+		let parsedCh = t.AssertOk(ParseDigestChallenge(www))
+		t.Equal(parsedCh.algorithm, alg)
+		t.Equal(parsedCh.nonce, ch.nonce)
+
+		// nc=00000001 succeeds
+		let cred1 = t.AssertOk(AnswerDigestChallenge(parsedCh, user, pass, .Register, uri, 1u64, "cnonceA"))
+		let authHdr1 = t.AssertOk(FormatDigestCredentials(cred1))
+		let parsedCred1 = t.AssertOk(ParseDigestCredentials(authHdr1))
+		_ = t.AssertOk(store.Verify(parsedCred1, .Register, pass, 1005))
+
+		// Replaying nc=00000001 MUST fail with .ReplayDetected
+		let replayErr = t.AssertErr(store.Verify(parsedCred1, .Register, pass, 1006))
+		t.Equal(replayErr.kind, GbErrorKind.ReplayDetected)
+
+		// Wrong password on nc=00000002 MUST fail with .AuthFailed without burning nc=2
+		let badCred2 = t.AssertOk(AnswerDigestChallenge(parsedCh, user, "wrong-pass", .Register, uri, 2u64, "cnonceB"))
+		let authErr = t.AssertErr(store.Verify(badCred2, .Register, pass, 1007))
+		t.Equal(authErr.kind, GbErrorKind.AuthFailed)
+
+		// Valid nc=00000002 succeeds (strictly monotonic)
+		let goodCred2 = t.AssertOk(AnswerDigestChallenge(parsedCh, user, pass, .Register, uri, 2u64, "cnonceB"))
+		_ = t.AssertOk(store.Verify(goodCred2, .Register, pass, 1008))
+
+		// Nonce expiry at t=1061 (> 1000 + 60) MUST fail with .NonceExpired
+		let goodCred3 = t.AssertOk(AnswerDigestChallenge(parsedCh, user, pass, .Register, uri, 3u64, "cnonceC"))
+		let expErr = t.AssertErr(store.Verify(goodCred3, .Register, pass, 1061))
+		t.Equal(expErr.kind, GbErrorKind.NonceExpired)
+		ai += 1
+	}
+}
+
+@Test
+fun TestGb35114Sm2CertChallengeAndSm4MediaKeyHooks(t: ^testing.Test) {
+	// Generate deterministic SM2 keypairs (CA and device) using `gm`
+	let caScalar = t.AssertOk(bytes.HexDecode("128B2FA8BD433C6C068C8D803DFF79792A519A55171B1B650C23661D15897263"))
+	let devScalar = t.AssertOk(bytes.HexDecode("3945208F7B2144B13F36E38AC6D39F95889393692860B51A42FB81EF4DF7C5B8"))
+	let caPriv = t.AssertOk(gm.Sm2PrivateKey.FromBytes(caScalar))
+	let devPriv = t.AssertOk(gm.Sm2PrivateKey.FromBytes(devScalar))
+	let devId = "34020000001320000001"
+	let srvId = "34020000002000000001"
+
+	// Build a genuine DER X.509 v3 SM2 certificate via `asn1.BuildSelfSignedCertDer` signed by CA SM2 key
+	let devSpki = t.AssertOk(BuildSm2SpkiDer(devPriv.PublicKey()))
+	let certDer = t.AssertOk(asn1.BuildSelfSignedCertDer(
+		devId,
+		"GB35114-Root-CA",
+		[0x01u8, 0x02u8, 0x03u8],
+		"250101000000Z",
+		"350101000000Z",
+		devSpki.AsSlice(),
+		asn1.OID_SM2_WITH_SM3,
+		[],
+		false,
+		0,
+	) { tbs =>
+		let tbsList = List[U8].WithCapacity(tbs.Len())
+		tbsList.AppendSlice(tbs)
+		match caPriv.Sign(gm.Sm2DefaultUserId(), tbsList) {
+			.Ok(sig) => .Ok(sig.ToDerBytes())
+			.Err(e) => .Err(e.ToString())
+		}
+	})
+
+	// Parse & verify GB 35114 device certificate via `asn1` + `gm`
+	let parsedCert = t.AssertOk(ParseGb35114DeviceCert(certDer.AsSlice(), devId, 1760000000))
+	t.Equal(parsedCert.summary.subjectCn, devId)
+	_ = t.AssertOk(VerifyGb35114CertSignature(parsedCert, caPriv.PublicKey()))
+
+	// Wrong issuer key must fail verification
+	let badIssuerErr = t.AssertErr(VerifyGb35114CertSignature(parsedCert, devPriv.PublicKey()))
+	t.Equal(badIssuerErr.kind, GbErrorKind.AuthFailed)
+
+	// Device ID mismatch must fail
+	let badIdErr = t.AssertErr(ParseGb35114DeviceCert(certDer.AsSlice(), "34020000009999999999", 1760000000))
+	t.Equal(badIdErr.kind, GbErrorKind.AuthFailed)
+
+	// Bidirectional SM2-with-SM3 challenge-response verification
+	let sigDer = t.AssertOk(SignGb35114Challenge(devPriv, "rand-dev-1", "rand-srv-2", devId, srvId))
+	_ = t.AssertOk(VerifyGb35114Challenge(parsedCert.sm2PublicKey, "rand-dev-1", "rand-srv-2", devId, srvId, sigDer))
+	let tamperErr = t.AssertErr(VerifyGb35114Challenge(parsedCert.sm2PublicKey, "rand-dev-X", "rand-srv-2", devId, srvId, sigDer))
+	t.Equal(tamperErr.kind, GbErrorKind.AuthFailed)
+
+	// SM4-GCM media key envelope protection bound to deviceId + ssrc
+	let kek = t.AssertOk(bytes.HexDecode("0123456789ABCDEFFEDCBA9876543210"))
+	let nonce12 = t.AssertOk(bytes.HexDecode("000102030405060708090A0B"))
+	let mediaKey = t.AssertOk(bytes.HexDecode("A1A2A3A4A5A6A7A8B1B2B3B4B5B6B7B8"))
+	let sealed = t.AssertOk(EncryptGb35114MediaKey(kek, nonce12, mediaKey, devId, "0200000001"))
+	let opened = t.AssertOk(DecryptGb35114MediaKey(kek, nonce12, sealed, devId, "0200000001"))
+	t.Equal(bytes.HexEncode(opened), bytes.HexEncode(mediaKey))
+	// Wrong SSRC in AAD must fail authentication
+	let aadErr = t.AssertErr(DecryptGb35114MediaKey(kek, nonce12, sealed, devId, "0200000099"))
+	t.Equal(aadErr.kind, GbErrorKind.AuthFailed)
+}
+
+@Test
+fun TestManscdpXmlAndPtzCodecAndXxeRejection(t: ^testing.Test) {
+	// 1. Keepalive round-trip
+	let kaXml = t.AssertOk(BuildKeepaliveXml(KeepaliveNotify{ sn: 42u32; deviceId: "34020000001320000001"; status: "OK" }))
+	match t.AssertOk(ParseManscdpXml(kaXml)) {
+		.Keepalive(k) => {
+			t.Equal(k.sn, 42u32)
+			t.Equal(k.deviceId, "34020000001320000001")
+			t.Equal(k.status, "OK")
+		}
+		_ => t.Fail("expected Keepalive")
+	}
+
+	// 2. Catalog multi-channel round-trip (with XML-special chars in Name)
+	let catItems: List[CatalogItem] = [
+		CatalogItem{
+			deviceId: "34020000001310000001"
+			name: "Gate <North> & West"
+			manufacturer: "LinCam"
+			model: "LC-4K"
+			status: "ON"
+			longitude: "116.404"
+			latitude: "39.915"
+		},
+		CatalogItem{ deviceId: "34020000001310000002"; name: "Lobby Camera"; status: "ON" },
+	]
+	let catXml = t.AssertOk(BuildCatalogResponseXml(CatalogResponse{
+		sn: 101u32
+		deviceId: "34020000001320000001"
+		sumNum: 2
+		items: catItems
+	}))
+	match t.AssertOk(ParseManscdpXml(catXml)) {
+		.CatalogResponse(c) => {
+			t.Equal(c.sn, 101u32)
+			t.Equal(c.sumNum, 2)
+			t.Equal(c.items.Len(), 2)
+			t.Equal(c.items[0].name, "Gate <North> & West")
+			t.Equal(c.items[1].deviceId, "34020000001310000002")
+		}
+		_ => t.Fail("expected CatalogResponse")
+	}
+
+	// 3. DeviceInfo, DeviceStatus, Alarm, RecordInfo round-trips
+	let infoXml = t.AssertOk(BuildDeviceInfoResponseXml(DeviceInfoResponse{
+		sn: 7u32
+		deviceId: "34020000001320000001"
+		deviceName: "IPC-01"
+		manufacturer: "LinSec"
+		model: "S200"
+		firmware: "v2.4.1"
+		channel: 4
+	}))
+	match t.AssertOk(ParseManscdpXml(infoXml)) {
+		.DeviceInfoResponse(info) => {
+			t.Equal(info.manufacturer, "LinSec")
+			t.Equal(info.channel, 4)
+		}
+		_ => t.Fail("expected DeviceInfoResponse")
+	}
+
+	let statusXml = t.AssertOk(BuildDeviceStatusResponseXml(DeviceStatusResponse{
+		sn: 8u32
+		deviceId: "34020000001320000001"
+		online: "ONLINE"
+		status: "OK"
+		deviceTime: "2026-12-29T12:00:00"
+	}))
+	match t.AssertOk(ParseManscdpXml(statusXml)) {
+		.DeviceStatusResponse(st) => {
+			t.Equal(st.online, "ONLINE")
+			t.Equal(st.deviceTime, "2026-12-29T12:00:00")
+		}
+		_ => t.Fail("expected DeviceStatusResponse")
+	}
+
+	let alarmXml = t.AssertOk(BuildAlarmNotifyXml(AlarmNotify{
+		sn: 9u32
+		deviceId: "34020000001310000001"
+		alarmPriority: "4"
+		alarmMethod: "5"
+		alarmTime: "2026-12-29T12:05:00"
+		alarmDescription: "Motion Detected"
+	}))
+	match t.AssertOk(ParseManscdpXml(alarmXml)) {
+		.Alarm(a) => {
+			t.Equal(a.alarmPriority, "4")
+			t.Equal(a.alarmDescription, "Motion Detected")
+		}
+		_ => t.Fail("expected Alarm")
+	}
+
+	let recXml = t.AssertOk(BuildRecordInfoResponseXml(RecordInfoResponse{
+		sn: 10u32
+		deviceId: "34020000001310000001"
+		name: "Camera1"
+		sumNum: 1
+		items: [
+			RecordItem{
+				deviceId: "34020000001310000001"
+				name: "rec001"
+				startTime: "2026-12-29T10:00:00"
+				endTime: "2026-12-29T11:00:00"
+			},
+		]
+	}))
+	match t.AssertOk(ParseManscdpXml(recXml)) {
+		.RecordInfoResponse(r) => {
+			t.Equal(r.items.Len(), 1)
+			t.Equal(r.items[0].startTime, "2026-12-29T10:00:00")
+		}
+		_ => t.Fail("expected RecordInfoResponse")
+	}
+
+	// 4. 8-byte GB28181 PTZ command encode/decode + XML DeviceControl + checksum verification
+	let ptzRightZoom = PtzCommand.Move(0x0123u16, PTZ_CMD_RIGHT | PTZ_CMD_ZOOM_IN, 0x80u8, 0x00u8, 0x05u8)
+	let ptzHex = t.AssertOk(ptzRightZoom.EncodeHex())
+	t.Equal(ptzHex.Len(), 16)
+	let ptzDecoded = t.AssertOk(PtzCommand.DecodeHex(ptzHex))
+	t.Equal(ptzDecoded, ptzRightZoom)
+
+	// Known GB/T 28181 Stop command for address 1: A5 0F 01 00 00 00 00 B5
+	let stopCmd = PtzCommand.Stop(1u16)
+	t.Equal(t.AssertOk(stopCmd.EncodeHex()), "A50F0100000000B5")
+
+	// Tampered checksum MUST be rejected
+	let badPtz1 = t.AssertErr(PtzCommand.DecodeHex("A50F0100000000B6"))
+	t.Equal(badPtz1.kind, GbErrorKind.InvalidPtz)
+	// Wrong sync byte MUST be rejected
+	let badPtz2 = t.AssertErr(PtzCommand.DecodeHex("A40F0100000000B4"))
+	t.Equal(badPtz2.kind, GbErrorKind.InvalidPtz)
+	// Bad check nibble MUST be rejected
+	let badPtz3 = t.AssertErr(PtzCommand.DecodeHex("A50E0100000000B4"))
+	t.Equal(badPtz3.kind, GbErrorKind.InvalidPtz)
+
+	// DeviceControl XML with PTZ
+	let ptzXml = t.AssertOk(BuildDeviceControlPtzXml(55u32, "34020000001310000001", ptzRightZoom))
+	match t.AssertOk(ParseManscdpXml(ptzXml)) {
+		.DeviceControlPtz(dc) => {
+			t.Equal(dc.sn, 55u32)
+			t.Equal(dc.ptz, ptzRightZoom)
+			t.Equal(dc.ptzHex, ptzHex)
+		}
+		_ => t.Fail("expected DeviceControlPtz")
+	}
+
+	// 5. XXE DOCTYPE/ENTITY attack MUST be rejected by `xml`
+	let xxe = #"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Notify><CmdType>Keepalive</CmdType><SN>1</SN><DeviceID>&xxe;</DeviceID><Status>OK</Status></Notify>"#
+	let xxeErr = t.AssertErr(ParseManscdpXml(xxe))
+	t.Equal(xxeErr.kind, GbErrorKind.InvalidXml)
+}
+
+@Test
+fun TestGb28181SdpModesAndValidation(t: ^testing.Test) {
+	let offer = GbSdp{
+		deviceId: "34020000001310000001"
+		sessionType: .Play
+		ip: "10.10.0.5"
+		port: 30000u16
+		transport: .TcpPassive
+		direction: "recvonly"
+		ssrc10: "0200000001"
+		formatDesc: "v/2/4/25/1/4000a/1/8/1"
+	}
+	let sdpText = t.AssertOk(BuildGbSdp(offer))
+	let parsed = t.AssertOk(ParseGbSdp(sdpText))
+	t.Equal(parsed.deviceId, offer.deviceId)
+	t.Equal(parsed.sessionType, GbSessionType.Play)
+	t.Equal(parsed.ip, "10.10.0.5")
+	t.Equal(parsed.port, 30000u16)
+	t.Equal(parsed.transport, GbMediaTransport.TcpPassive)
+	t.Equal(parsed.direction, "recvonly")
+	t.Equal(parsed.ssrc10, "0200000001")
+	t.Equal(parsed.formatDesc, "v/2/4/25/1/4000a/1/8/1")
+
+	// Playback UDP mode with timing window
+	let pb = GbSdp{
+		deviceId: "34020000001310000001"
+		sessionType: .Playback
+		ip: "10.10.0.8"
+		port: 30002u16
+		transport: .Udp
+		startTime: 1700000000u64
+		endTime: 1700003600u64
+		ssrc10: "1200000009"
+	}
+	let pbText = t.AssertOk(BuildGbSdp(pb))
+	let pbParsed = t.AssertOk(ParseGbSdp(pbText))
+	t.Equal(pbParsed.sessionType, GbSessionType.Playback)
+	t.Equal(pbParsed.transport, GbMediaTransport.Udp)
+	t.Equal(pbParsed.startTime, 1700000000u64)
+	t.Equal(pbParsed.endTime, 1700003600u64)
+	t.Equal(pbParsed.ssrc10, "1200000009")
+
+	// Invalid SSRC (not 10 digits) MUST fail
+	let badSdp = GbSdp{
+		deviceId: "34020000001310000001"
+		ip: "10.10.0.5"
+		port: 30000u16
+		ssrc10: "12345"
+	}
+	let ssrcErr = t.AssertErr(BuildGbSdp(badSdp))
+	t.Equal(ssrcErr.kind, GbErrorKind.InvalidSdp)
+}
+
+@Test
+fun TestMpegPsOverRtpAndRfc4571RoundTripAndAdversarialBounds(t: ^testing.Test) {
+	// Synthetic H.264 IDR NALU + H.265 frame + G.711A audio frame
+	let h264Idr = List[U8].WithCapacity(3200)
+	h264Idr.AppendSlice([0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x65u8])
+	var k: I64 = 0
+	for k < 3195 {
+		h264Idr.Push((k & 0xFF) as U8)
+		k += 1
+	}
+	let g711Audio = BytesFromStr("G711A-AUDIO-FRAME-0123456789ABCDEF")
+
+	// Mux H.264 keyframe (Pack + System + PSM + PES) & G.711A audio (Pack + PES)
+	let psVideo = t.AssertOk(MuxElementaryToPs(.H264, .G711A, true, true, true, 90000u64, h264Idr.AsSlice()))
+	let psAudio = t.AssertOk(MuxElementaryToPs(.H264, .G711A, true, false, false, 93600u64, g711Audio.AsSlice()))
+
+	// Packetize into multiple MTU=1000 RTP packets via `rtsp.BuildRtpPacket`, wrap in RFC 4571 TCP framing
+	let ssrc = 200000001u32
+	let rtpV = t.AssertOk(PacketizePsToRtp(psVideo.AsSlice(), ssrc, 100u16, 90000u32, RTP_PT_PS, 1000))
+	t.Assert(rtpV.Len() >= 3)
+	let rtpA = t.AssertOk(PacketizePsToRtp(psAudio.AsSlice(), ssrc, (100 + rtpV.Len()) as U16, 93600u32, RTP_PT_PS, 1000))
+
+	// Concatenate RFC 4571 frames and feed byte-by-byte / arbitrary slices into Rfc4571Framer -> PsDemuxer
+	let wire = List[U8].New()
+	var i: I64 = 0
+	for i < rtpV.Len() {
+		let f = t.AssertOk(EncodeRfc4571Frame(rtpV[i].AsSlice()))
+		wire.AppendSlice(f.AsSlice())
+		i += 1
+	}
+	i = 0
+	for i < rtpA.Len() {
+		let f = t.AssertOk(EncodeRfc4571Frame(rtpA[i].AsSlice()))
+		wire.AppendSlice(f.AsSlice())
+		i += 1
+	}
+
+	var framer = Rfc4571Framer.New(MAX_RFC4571_PACKET_BYTES)
+	let rtpOut = List[List[U8]].New()
+	// Feed in uneven 37-byte chunks to exercise fragmentation & reassembly
+	var off: I64 = 0
+	for off < wire.Len() {
+		let take = if wire.Len() - off > 37 {
+			37
+		} else {
+			wire.Len() - off
+		}
+		_ = t.AssertOk(framer.Feed(wire.AsSlice()[off..off + take], rtpOut))
+		off += take
+	}
+	t.Equal(rtpOut.Len(), rtpV.Len() + rtpA.Len())
+
+	var demux = PsDemuxer.New()
+	demux.WithExpectedSsrc(ssrc)
+	let frames = List[ElementaryFrame].New()
+	i = 0
+	for i < rtpOut.Len() {
+		_ = t.AssertOk(demux.FeedRtpPacket(rtpOut[i].AsSlice(), frames))
+		i += 1
+	}
+	t.Equal(demux.RtpSeqGaps(), 0)
+	t.Equal(frames.Len(), 2)
+	t.Equal(frames[0].codec, ElementaryCodec.H264)
+	t.Assert(frames[0].isKeyframe)
+	t.Assert(frames[0].hasPts)
+	t.Equal(frames[0].pts, 90000u64)
+	t.Equal(frames[0].data.Len(), h264Idr.Len())
+	t.Equal(bytes.HexEncode(frames[0].data), bytes.HexEncode(h264Idr))
+
+	t.Equal(frames[1].codec, ElementaryCodec.G711A)
+	t.Equal(frames[1].pts, 93600u64)
+	t.Equal(String.FromBytes(frames[1].data.AsSlice()), "G711A-AUDIO-FRAME-0123456789ABCDEF")
+
+	// H.265 PSM detection
+	let h265Unit = BytesFromStr("H265-VPS-SPS-PPS-IDR")
+	let psH265 = t.AssertOk(MuxElementaryToPs(.H265, .G711U, false, true, true, 180000u64, h265Unit.AsSlice()))
+	var demux265 = PsDemuxer.New()
+	let frames265 = List[ElementaryFrame].New()
+	_ = t.AssertOk(demux265.FeedPsBytes(psH265.AsSlice(), frames265))
+	_ = t.AssertOk(demux265.Flush(frames265))
+	t.Equal(frames265.Len(), 1)
+	t.Equal(frames265[0].codec, ElementaryCodec.H265)
+	t.Equal(String.FromBytes(frames265[0].data.AsSlice()), "H265-VPS-SPS-PPS-IDR")
+
+	// Adversarial malformed / truncated / length-bomb MPEG-PS packets MUST return Err cleanly (zero panics!)
+	// a) Garbage prefix
+	var dBad1 = PsDemuxer.New()
+	let fBad = List[ElementaryFrame].New()
+	let eBad1 = t.AssertErr(dBad1.FeedPsBytes([0xFFu8, 0xEEu8, 0xDDu8, 0xCCu8], fBad))
+	t.Equal(eBad1.kind, GbErrorKind.InvalidPs)
+
+	// b) Malformed Pack Header marker bits
+	var dBad2 = PsDemuxer.New()
+	let badPack: List[U8] = [
+		0x00u8, 0x00u8, 0x01u8, 0xBAu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+		0x00u8, 0x00u8, 0x00u8,
+	]
+	let eBad2 = t.AssertErr(dBad2.FeedPsBytes(badPack.AsSlice(), fBad))
+	t.Equal(eBad2.kind, GbErrorKind.InvalidPs)
+
+	// c) PSM with inner ps_info_len overflow bomb
+	var dBad3 = PsDemuxer.New()
+	let badPsm: List[U8] = [
+		0x00u8, 0x00u8, 0x01u8, 0xBCu8, 0x00u8, 0x0Au8, 0xE1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8,
+		0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+	]
+	// psmLen = 10
+	// ps_info_len = 65535 > psmLen!
+	let eBad3 = t.AssertErr(dBad3.FeedPsBytes(badPsm.AsSlice(), fBad))
+	t.Equal(eBad3.kind, GbErrorKind.InvalidPs)
+
+	// d) PES with header_data_length > pes_packet_length - 3
+	var dBad4 = PsDemuxer.New()
+	let badPes: List[U8] = [
+		0x00u8, 0x00u8, 0x01u8, 0xE0u8, 0x00u8, 0x05u8, 0x84u8, 0x80u8, 0x0Au8, 0x00u8, 0x00u8,
+	]
+	// pesLen = 5 -> max hdrDataLen = 2
+	// hdrDataLen = 10 > 2!
+	let eBad4 = t.AssertErr(dBad4.FeedPsBytes(badPes.AsSlice(), fBad))
+	t.Equal(eBad4.kind, GbErrorKind.InvalidPs)
+
+	// e) Truncated Pack Header waits safely without panic
+	var dTrunc = PsDemuxer.New()
+	_ = t.AssertOk(dTrunc.FeedPsBytes([0x00u8, 0x00u8, 0x01u8, 0xBAu8, 0x44u8], fBad))
+	t.Equal(fBad.Len(), 0)
+}
+
+@Test
+fun TestSansIoServerLifecycleAndHeartbeatTimeoutSweep(t: ^testing.Test) {
+	let srvCfg = GbServerConfig{
+		serverId: "34020000002000000001"
+		domain: "3402000000"
+		realm: "3402000000"
+		host: "127.0.0.1"
+		port: 5060u16
+		defaultPassword: "Password@28181"
+		digestAlgorithm: .Sm3
+		keepaliveTimeoutSec: 60
+		defaultExpiresSec: 300
+	}
+	var srv = GbServer.New(srvCfg, "srv-nonce-secret")
+	var dev = GbDeviceClient.New(
+		"34020000001320000001",
+		srvCfg.serverId,
+		srvCfg.domain,
+		"Password@28181",
+		"127.0.0.1",
+		15060u16,
+		"127.0.0.1",
+		5060u16,
+	)
+
+	// 1. Initial REGISTER -> 401
+	let r1 = dev.BuildRegister(300, "reg-call-1")
+	let resp401 = t.AssertOk(srv.HandleRequest(r1, "127.0.0.1:15060", 1000))
+	t.Equal(resp401.statusCode, 401u16)
+
+	// 2. Authenticated REGISTER (SM3 Digest) -> 200 OK
+	let r2 = t.AssertOk(dev.BuildRegisterWithAuth(resp401, 300, "reg-call-1", "dev-cnonce-1"))
+	let resp200 = t.AssertOk(srv.HandleRequest(r2, "127.0.0.1:15060", 1001))
+	t.Equal(resp200.statusCode, 200u16)
+	t.Equal(srv.DeviceCount(), 1)
+
+	// 3. Replaying exact same REGISTER -> 403 Forbidden (Replay Detected)
+	let respReplay = t.AssertOk(srv.HandleRequest(r2, "127.0.0.1:15060", 1002))
+	t.Equal(respReplay.statusCode, 403u16)
+
+	// 4. Keepalive refreshes heartbeat at t=1050
+	let ka = t.AssertOk(dev.BuildKeepalive(1u32))
+	let kaResp = t.AssertOk(srv.HandleRequest(ka, "127.0.0.1:15060", 1050))
+	t.Equal(kaResp.statusCode, 200u16)
+	t.Equal(srv.SweepTimeouts(1090).Len(), 0)
+
+	// 5. Heartbeat silence past 60s transitions device to Offline at t=1111
+	let timedOut = srv.SweepTimeouts(1111)
+	t.Equal(timedOut.Len(), 1)
+	match srv.GetDevice(dev.deviceId) {
+		.Some(d) => t.Equal(d.status, DeviceState.Offline)
+		.None => t.Fail("expected device record")
+	}
+
+	// 6. Re-register with Expires: 0 unregisters device cleanly
+	let ch2 = t.AssertOk(srv.HandleRequest(dev.BuildRegister(0, "reg-call-2"), "127.0.0.1:15060", 1200))
+	t.Equal(ch2.statusCode, 401u16)
+	let unreg = t.AssertOk(dev.BuildRegisterWithAuth(ch2, 0, "reg-call-2", "dev-cnonce-unreg"))
+	let unregResp = t.AssertOk(srv.HandleRequest(unreg, "127.0.0.1:15060", 1201))
+	t.Equal(unregResp.statusCode, 200u16)
+	t.Equal(srv.DeviceCount(), 0)
+}
+
+@Test
+fun TestSipUriAndRegistrationExpiryAndMultiPesLargeFrame(t: ^testing.Test) {
+	// 1. SIP URI parsing (sip, sips, default port, explicit port, transport)
+	let u1 = t.AssertOk(ParseSipUri("<sip:34020000001320000001@10.0.0.5:5080;transport=tcp>"))
+	t.Equal(u1.scheme, "sip")
+	t.Equal(u1.user, "34020000001320000001")
+	t.Equal(u1.host, "10.0.0.5")
+	t.Equal(u1.port, 5080u16)
+	t.Equal(u1.transport, "tcp")
+
+	let u2 = t.AssertOk(ParseSipUri("sips:server@gb.example.com"))
+	t.Equal(u2.scheme, "sips")
+	t.Equal(u2.port, 5061u16)
+
+	let badUri = t.AssertErr(ParseSipUri("http://not-sip.example.com"))
+	t.Equal(badUri.kind, GbErrorKind.InvalidSip)
+
+	// 2. Registration expiration sweep (expiresSec=60, keepaliveTimeoutSec=300)
+	let srvCfg = GbServerConfig{
+		serverId: "34020000002000000001"
+		domain: "3402000000"
+		realm: "3402000000"
+		host: "127.0.0.1"
+		port: 5060u16
+		defaultPassword: "pw"
+		digestAlgorithm: .Sha256
+		keepaliveTimeoutSec: 300
+		defaultExpiresSec: 60
+	}
+	var srv = GbServer.New(srvCfg, "exp-secret")
+	var dev = GbDeviceClient.New(
+		"34020000001320000009",
+		srvCfg.serverId,
+		srvCfg.domain,
+		"pw",
+		"127.0.0.1",
+		15061u16,
+		"127.0.0.1",
+		5060u16,
+	)
+	let c401 = t.AssertOk(srv.HandleRequest(dev.BuildRegister(60, "exp-c1"), "127.0.0.1:15061", 2000))
+	let regAuth = t.AssertOk(dev.BuildRegisterWithAuth(c401, 60, "exp-c1", "cn1"))
+	let r200 = t.AssertOk(srv.HandleRequest(regAuth, "127.0.0.1:15061", 2001))
+	t.Equal(r200.statusCode, 200u16)
+
+	// PTZ request builder works for registered device
+	let ptzReq = t.AssertOk(srv.BuildPtzControlRequest(
+		dev.deviceId,
+		"34020000001310000009",
+		7u32,
+		PtzCommand.Preset(1u16, PTZ_CMD_CALL_PRESET, 3u8),
+	))
+	match t.AssertOk(ParseManscdpXml(ptzReq.body)) {
+		.DeviceControlPtz(dc) => {
+			t.Equal(dc.ptz.instruction, PTZ_CMD_CALL_PRESET)
+			t.Equal(dc.ptz.data2, 3u8)
+		}
+		_ => t.Fail("expected DeviceControlPtz")
+	}
+
+	// Expire at t=2062 (> 2001 + 60)
+	let expired = srv.SweepTimeouts(2062)
+	t.Equal(expired.Len(), 1)
+	match srv.GetDevice(dev.deviceId) {
+		.Some(d) => t.Equal(d.status, DeviceState.Expired)
+		.None => t.Fail("expected expired device record")
+	}
+
+	// 3. Large >65000B video frame split across multiple PES packets reassembles losslessly
+	let bigFrame = List[U8].WithCapacity(70000)
+	bigFrame.AppendSlice([0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x65u8])
+	var bi: I64 = 0
+	for bi < 69995 {
+		bigFrame.Push((bi * 13 & 0xFF) as U8)
+		bi += 1
+	}
+	let bigPs = t.AssertOk(MuxElementaryToPs(.H264, .G711A, false, true, true, 270000u64, bigFrame.AsSlice()))
+	let bigRtp = t.AssertOk(PacketizePsToRtp(bigPs.AsSlice(), 0x11223344u32, 500u16, 270000u32, RTP_PT_PS, 1400))
+	t.Assert(bigRtp.Len() >= 50)
+	var demux = PsDemuxer.New()
+	demux.WithExpectedSsrc(0x11223344u32)
+	let out = List[ElementaryFrame].New()
+	var ri: I64 = 0
+	for ri < bigRtp.Len() {
+		_ = t.AssertOk(demux.FeedRtpPacket(bigRtp[ri].AsSlice(), out))
+		ri += 1
+	}
+	t.Equal(out.Len(), 1)
+	t.Equal(out[0].data.Len(), 70000)
+	t.Equal(out[0].pts, 270000u64)
+
+	// 4. SSRC mismatch and RFC 4571 zero-length rejection
+	let wrongSsrcRtp = t.AssertOk(PacketizePsToRtp(bigPs.AsSlice()[0..64], 0x99999999u32, 1u16, 0u32, RTP_PT_PS, 1400))
+	let ssrcErr = t.AssertErr(demux.FeedRtpPacket(wrongSsrcRtp[0].AsSlice(), out))
+	t.Equal(ssrcErr.kind, GbErrorKind.InvalidRtp)
+
+	var framer = Rfc4571Framer.New(1500)
+	let rtpDummy = List[List[U8]].New()
+	let zErr = t.AssertErr(framer.Feed([0x00u8, 0x00u8], rtpDummy))
+	t.Equal(zErr.kind, GbErrorKind.InvalidRtp)
+	let overErr = t.AssertErr(framer.Feed([0x08u8, 0x00u8, 0x01u8], rtpDummy))
+	t.Equal(overErr.kind, GbErrorKind.LimitExceeded)
+}
