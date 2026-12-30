@@ -105,6 +105,7 @@ def PtzCommand {
 	}
 
 	/// Encodes this PTZ command into its exact 8-byte wire format with byte-1 check nibble and byte-7 mod-256 checksum.
+	@Inline
 	pub fun EncodeBytes(self) -> Array[U8, 8] ! GbError {
 		if self.version > 0x0Fu8 {
 			return .Err(GbError.New(.InvalidPtz, "ptz: version must be 0..15"))
@@ -135,6 +136,7 @@ def PtzCommand {
 	}
 
 	/// Strictly decodes an 8-byte GB/T 28181 PTZ command, validating sync byte `0xA5`, check nibble, and byte-7 checksum.
+	@Inline
 	pub fun DecodeBytes(raw: Slice[U8]) -> PtzCommand ! GbError {
 		if raw.Len() != 8 {
 			return .Err(GbError.New(.InvalidPtz, "ptz: command must be exactly 8 bytes"))
@@ -582,23 +584,37 @@ pub fun BuildDeviceControlPtzXml(sn: U32, deviceId: String, ptz: PtzCommand) -> 
 
 // --- XML Parser (strictly delegating to `xml.ParseWith` + `xml.XmlDoc`) ---
 
-fun ChildText(doc: xml.XmlDoc, parent: I32, tag: String) -> String {
-	match doc.FindChild(parent, tag) {
-		.Some(idx) => TrimAscii(doc.TextContent(idx))
-		.None => ""
+/// Zero-allocation fast path extracting trimmed text content of a simple element node in `doc`.
+@Inline
+fun FastNodeText(doc: xml.XmlDoc, idx: I32) -> String {
+	let nodes = doc.nodes
+	let n = nodes.Len()
+	let i64Idx = idx as I64
+	if i64Idx < 0 || i64Idx >= n {
+		return ""
 	}
+	let fc = nodes[i64Idx].firstChild
+	if fc < 0 {
+		return ""
+	}
+	let fc64 = fc as I64
+	if fc64 < n {
+		let child = nodes[fc64]
+		if child.nextSibling < 0 {
+			match child.kind {
+				.Text => return TrimAscii(child.value)
+				.Cdata => return TrimAscii(child.value)
+				_ => {}
+			}
+		}
+	}
+	TrimAscii(doc.TextContent(idx))
 }
 
-fun RequiredChildText(doc: xml.XmlDoc, parent: I32, tag: String) -> String ! GbError {
-	let v = ChildText(doc, parent, tag)
-	if v.Len() == 0 {
-		return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <" + tag + ">"))
+fun ParseSnText(s: String) -> U32 ! GbError {
+	if s.Len() == 0 {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <SN>"))
 	}
-	.Ok(v)
-}
-
-fun ParseSnElement(doc: xml.XmlDoc, root: I32) -> U32 ! GbError {
-	let s = try RequiredChildText(doc, root, "SN")
 	match ParseU64Strict(s) {
 		.Some(v) => if v <= 4294967295u64 {
 			.Ok(v as U32)
@@ -618,17 +634,180 @@ pub fun ParseManscdpXml(input: String) -> ManscdpMessage ! GbError {
 		.Err(e) => return .Err(MapXmlErr(e))
 	}
 	let rootIdx = doc.RootIndex()
-	let rootNode = match doc.NodeAt(rootIdx) {
-		.Some(n) => n
-		.None => return .Err(GbError.New(.InvalidXml, "manscdp: missing root element"))
+	let nodes = doc.nodes
+	let nodeCount = nodes.Len()
+	if rootIdx < 0 || rootIdx as I64 >= nodeCount {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing root element"))
 	}
+	let rootNode = nodes[rootIdx as I64]
 	let rootName = rootNode.name
-	let cmdType = try RequiredChildText(doc, rootIdx, "CmdType")
-	let sn = try ParseSnElement(doc, rootIdx)
-	let deviceId = try RequiredChildText(doc, rootIdx, "DeviceID")
+
+	// Single-pass scan over direct root element children (avoids repeated FindChild/TextContent allocations)
+	var cmdType = ""
+	var snText = ""
+	var deviceId = ""
+	var status = ""
+	var sumStr = ""
+	var deviceListIdx: I32 = -1
+	var recordListIdx: I32 = -1
+	var deviceName = ""
+	var resultText = ""
+	var manufacturer = ""
+	var model = ""
+	var firmware = ""
+	var channelStr = ""
+	var online = ""
+	var encode = ""
+	var record = ""
+	var deviceTime = ""
+	var alarmPriority = ""
+	var alarmMethod = ""
+	var alarmTime = ""
+	var alarmDescription = ""
+	var longitude = ""
+	var latitude = ""
+	var startTime = ""
+	var endTime = ""
+	var recordType = ""
+	var nameText = ""
+	var ptzHex = ""
+
+	var cur = rootNode.firstChild
+	var guard: I64 = 0
+	for cur >= 0 && cur as I64 < nodeCount && guard < nodeCount {
+		let cn = nodes[cur as I64]
+		match cn.kind {
+			.Element => {
+				let tag = cn.name
+				if tag == "CmdType" {
+					if cmdType.Len() == 0 {
+						cmdType = FastNodeText(doc, cur)
+					}
+				} else if tag == "SN" {
+					if snText.Len() == 0 {
+						snText = FastNodeText(doc, cur)
+					}
+				} else if tag == "DeviceID" {
+					if deviceId.Len() == 0 {
+						deviceId = FastNodeText(doc, cur)
+					}
+				} else if tag == "DeviceList" {
+					if deviceListIdx < 0 {
+						deviceListIdx = cur
+					}
+				} else if tag == "SumNum" {
+					if sumStr.Len() == 0 {
+						sumStr = FastNodeText(doc, cur)
+					}
+				} else if tag == "Status" {
+					if status.Len() == 0 {
+						status = FastNodeText(doc, cur)
+					}
+				} else if tag == "PTZCmd" {
+					if ptzHex.Len() == 0 {
+						ptzHex = FastNodeText(doc, cur)
+					}
+				} else if tag == "RecordList" {
+					if recordListIdx < 0 {
+						recordListIdx = cur
+					}
+				} else if tag == "Result" {
+					if resultText.Len() == 0 {
+						resultText = FastNodeText(doc, cur)
+					}
+				} else if tag == "DeviceName" {
+					if deviceName.Len() == 0 {
+						deviceName = FastNodeText(doc, cur)
+					}
+				} else if tag == "Manufacturer" {
+					if manufacturer.Len() == 0 {
+						manufacturer = FastNodeText(doc, cur)
+					}
+				} else if tag == "Model" {
+					if model.Len() == 0 {
+						model = FastNodeText(doc, cur)
+					}
+				} else if tag == "Firmware" {
+					if firmware.Len() == 0 {
+						firmware = FastNodeText(doc, cur)
+					}
+				} else if tag == "Channel" {
+					if channelStr.Len() == 0 {
+						channelStr = FastNodeText(doc, cur)
+					}
+				} else if tag == "Online" {
+					if online.Len() == 0 {
+						online = FastNodeText(doc, cur)
+					}
+				} else if tag == "Encode" {
+					if encode.Len() == 0 {
+						encode = FastNodeText(doc, cur)
+					}
+				} else if tag == "Record" {
+					if record.Len() == 0 {
+						record = FastNodeText(doc, cur)
+					}
+				} else if tag == "DeviceTime" {
+					if deviceTime.Len() == 0 {
+						deviceTime = FastNodeText(doc, cur)
+					}
+				} else if tag == "AlarmPriority" {
+					if alarmPriority.Len() == 0 {
+						alarmPriority = FastNodeText(doc, cur)
+					}
+				} else if tag == "AlarmMethod" {
+					if alarmMethod.Len() == 0 {
+						alarmMethod = FastNodeText(doc, cur)
+					}
+				} else if tag == "AlarmTime" {
+					if alarmTime.Len() == 0 {
+						alarmTime = FastNodeText(doc, cur)
+					}
+				} else if tag == "AlarmDescription" {
+					if alarmDescription.Len() == 0 {
+						alarmDescription = FastNodeText(doc, cur)
+					}
+				} else if tag == "Longitude" {
+					if longitude.Len() == 0 {
+						longitude = FastNodeText(doc, cur)
+					}
+				} else if tag == "Latitude" {
+					if latitude.Len() == 0 {
+						latitude = FastNodeText(doc, cur)
+					}
+				} else if tag == "StartTime" {
+					if startTime.Len() == 0 {
+						startTime = FastNodeText(doc, cur)
+					}
+				} else if tag == "EndTime" {
+					if endTime.Len() == 0 {
+						endTime = FastNodeText(doc, cur)
+					}
+				} else if tag == "Type" {
+					if recordType.Len() == 0 {
+						recordType = FastNodeText(doc, cur)
+					}
+				} else if tag == "Name" {
+					if nameText.Len() == 0 {
+						nameText = FastNodeText(doc, cur)
+					}
+				}
+			}
+			_ => {}
+		}
+		cur = cn.nextSibling
+		guard += 1
+	}
+
+	if cmdType.Len() == 0 {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <CmdType>"))
+	}
+	let sn = try ParseSnText(snText)
+	if deviceId.Len() == 0 {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <DeviceID>"))
+	}
 
 	if rootName == "Notify" && cmdType == "Keepalive" {
-		let status = ChildText(doc, rootIdx, "Status")
 		return .Ok(.Keepalive(KeepaliveNotify{
 			sn: sn
 			deviceId: deviceId
@@ -639,40 +818,140 @@ pub fun ParseManscdpXml(input: String) -> ManscdpMessage ! GbError {
 		return .Ok(.CatalogQuery(CatalogQuery{ sn: sn; deviceId: deviceId }))
 	}
 	if rootName == "Response" && cmdType == "Catalog" {
-		let sumStr = ChildText(doc, rootIdx, "SumNum")
 		let sumNum = match ParseI64Strict(sumStr) {
 			.Some(v) => v
 			.None => 0
 		}
-		let items = List[CatalogItem].New()
-		match doc.FindChild(rootIdx, "DeviceList") {
-			.Some(listIdx) => {
-				let itemNodes = doc.FindChildren(listIdx, "Item")
-				var i: I64 = 0
-				for i < itemNodes.Len() {
-					let itIdx = itemNodes[i]
-					let chId = try RequiredChildText(doc, itIdx, "DeviceID")
-					items.Push(CatalogItem{
-						deviceId: chId
-						name: ChildText(doc, itIdx, "Name")
-						manufacturer: ChildText(doc, itIdx, "Manufacturer")
-						model: ChildText(doc, itIdx, "Model")
-						owner: ChildText(doc, itIdx, "Owner")
-						civilCode: ChildText(doc, itIdx, "CivilCode")
-						address: ChildText(doc, itIdx, "Address")
-						parental: ChildText(doc, itIdx, "Parental")
-						parentId: ChildText(doc, itIdx, "ParentID")
-						safetyWay: ChildText(doc, itIdx, "SafetyWay")
-						registerWay: ChildText(doc, itIdx, "RegisterWay")
-						secrecy: ChildText(doc, itIdx, "Secrecy")
-						status: ChildText(doc, itIdx, "Status")
-						longitude: ChildText(doc, itIdx, "Longitude")
-						latitude: ChildText(doc, itIdx, "Latitude")
-					})
-					i += 1
+		let initCap = if sumNum > 0 && sumNum <= 256 {
+			sumNum
+		} else {
+			4
+		}
+		let items = List[CatalogItem].WithCapacity(initCap)
+		if deviceListIdx >= 0 {
+			var itCur = nodes[deviceListIdx as I64].firstChild
+			var itGuard: I64 = 0
+			for itCur >= 0 && itCur as I64 < nodeCount && itGuard < nodeCount {
+				let itNode = nodes[itCur as I64]
+				match itNode.kind {
+					.Element => {
+						if itNode.name == "Item" {
+							var chId = ""
+							var chName = ""
+							var chMfg = ""
+							var chModel = ""
+							var chOwner = ""
+							var chCivil = ""
+							var chAddr = ""
+							var chParental = ""
+							var chParentId = ""
+							var chSafety = ""
+							var chRegWay = ""
+							var chSecrecy = ""
+							var chStatus = ""
+							var chLon = ""
+							var chLat = ""
+							var fc = itNode.firstChild
+							var fGuard: I64 = 0
+							for fc >= 0 && fc as I64 < nodeCount && fGuard < nodeCount {
+								let fnNode = nodes[fc as I64]
+								match fnNode.kind {
+									.Element => {
+										let ftag = fnNode.name
+										if ftag == "DeviceID" {
+											if chId.Len() == 0 {
+												chId = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Name" {
+											if chName.Len() == 0 {
+												chName = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Manufacturer" {
+											if chMfg.Len() == 0 {
+												chMfg = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Model" {
+											if chModel.Len() == 0 {
+												chModel = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Owner" {
+											if chOwner.Len() == 0 {
+												chOwner = FastNodeText(doc, fc)
+											}
+										} else if ftag == "CivilCode" {
+											if chCivil.Len() == 0 {
+												chCivil = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Address" {
+											if chAddr.Len() == 0 {
+												chAddr = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Parental" {
+											if chParental.Len() == 0 {
+												chParental = FastNodeText(doc, fc)
+											}
+										} else if ftag == "ParentID" {
+											if chParentId.Len() == 0 {
+												chParentId = FastNodeText(doc, fc)
+											}
+										} else if ftag == "SafetyWay" {
+											if chSafety.Len() == 0 {
+												chSafety = FastNodeText(doc, fc)
+											}
+										} else if ftag == "RegisterWay" {
+											if chRegWay.Len() == 0 {
+												chRegWay = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Secrecy" {
+											if chSecrecy.Len() == 0 {
+												chSecrecy = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Status" {
+											if chStatus.Len() == 0 {
+												chStatus = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Longitude" {
+											if chLon.Len() == 0 {
+												chLon = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Latitude" {
+											if chLat.Len() == 0 {
+												chLat = FastNodeText(doc, fc)
+											}
+										}
+									}
+									_ => {}
+								}
+								fc = fnNode.nextSibling
+								fGuard += 1
+							}
+							if chId.Len() == 0 {
+								return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <DeviceID>"))
+							}
+							items.Push(CatalogItem{
+								deviceId: chId
+								name: chName
+								manufacturer: chMfg
+								model: chModel
+								owner: chOwner
+								civilCode: chCivil
+								address: chAddr
+								parental: chParental
+								parentId: chParentId
+								safetyWay: chSafety
+								registerWay: chRegWay
+								secrecy: chSecrecy
+								status: chStatus
+								longitude: chLon
+								latitude: chLat
+							})
+						}
+					}
+					_ => {}
 				}
+				itCur = itNode.nextSibling
+				itGuard += 1
 			}
-			.None => {}
 		}
 		return .Ok(.CatalogResponse(CatalogResponse{
 			sn: sn
@@ -685,19 +964,18 @@ pub fun ParseManscdpXml(input: String) -> ManscdpMessage ! GbError {
 		return .Ok(.DeviceInfoQuery(DeviceInfoQuery{ sn: sn; deviceId: deviceId }))
 	}
 	if rootName == "Response" && cmdType == "DeviceInfo" {
-		let chStr = ChildText(doc, rootIdx, "Channel")
-		let chNum = match ParseI64Strict(chStr) {
+		let chNum = match ParseI64Strict(channelStr) {
 			.Some(v) => v
 			.None => 0
 		}
 		return .Ok(.DeviceInfoResponse(DeviceInfoResponse{
 			sn: sn
 			deviceId: deviceId
-			deviceName: ChildText(doc, rootIdx, "DeviceName")
-			result: ChildText(doc, rootIdx, "Result")
-			manufacturer: ChildText(doc, rootIdx, "Manufacturer")
-			model: ChildText(doc, rootIdx, "Model")
-			firmware: ChildText(doc, rootIdx, "Firmware")
+			deviceName: deviceName
+			result: resultText
+			manufacturer: manufacturer
+			model: model
+			firmware: firmware
 			channel: chNum
 		}))
 	}
@@ -708,73 +986,147 @@ pub fun ParseManscdpXml(input: String) -> ManscdpMessage ! GbError {
 		return .Ok(.DeviceStatusResponse(DeviceStatusResponse{
 			sn: sn
 			deviceId: deviceId
-			result: ChildText(doc, rootIdx, "Result")
-			online: ChildText(doc, rootIdx, "Online")
-			status: ChildText(doc, rootIdx, "Status")
-			encode: ChildText(doc, rootIdx, "Encode")
-			record: ChildText(doc, rootIdx, "Record")
-			deviceTime: ChildText(doc, rootIdx, "DeviceTime")
+			result: resultText
+			online: online
+			status: status
+			encode: encode
+			record: record
+			deviceTime: deviceTime
 		}))
 	}
 	if rootName == "Notify" && cmdType == "Alarm" {
 		return .Ok(.Alarm(AlarmNotify{
 			sn: sn
 			deviceId: deviceId
-			alarmPriority: ChildText(doc, rootIdx, "AlarmPriority")
-			alarmMethod: ChildText(doc, rootIdx, "AlarmMethod")
-			alarmTime: ChildText(doc, rootIdx, "AlarmTime")
-			alarmDescription: ChildText(doc, rootIdx, "AlarmDescription")
-			longitude: ChildText(doc, rootIdx, "Longitude")
-			latitude: ChildText(doc, rootIdx, "Latitude")
+			alarmPriority: alarmPriority
+			alarmMethod: alarmMethod
+			alarmTime: alarmTime
+			alarmDescription: alarmDescription
+			longitude: longitude
+			latitude: latitude
 		}))
 	}
 	if rootName == "Query" && cmdType == "RecordInfo" {
+		if startTime.Len() == 0 {
+			return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <StartTime>"))
+		}
+		if endTime.Len() == 0 {
+			return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <EndTime>"))
+		}
 		return .Ok(.RecordInfoQuery(RecordInfoQuery{
 			sn: sn
 			deviceId: deviceId
-			startTime: try RequiredChildText(doc, rootIdx, "StartTime")
-			endTime: try RequiredChildText(doc, rootIdx, "EndTime")
-			recordType: ChildText(doc, rootIdx, "Type")
+			startTime: startTime
+			endTime: endTime
+			recordType: recordType
 		}))
 	}
 	if rootName == "Response" && cmdType == "RecordInfo" {
-		let sumStr = ChildText(doc, rootIdx, "SumNum")
 		let sumNum = match ParseI64Strict(sumStr) {
 			.Some(v) => v
 			.None => 0
 		}
-		let items = List[RecordItem].New()
-		match doc.FindChild(rootIdx, "RecordList") {
-			.Some(listIdx) => {
-				let itemNodes = doc.FindChildren(listIdx, "Item")
-				var i: I64 = 0
-				for i < itemNodes.Len() {
-					let itIdx = itemNodes[i]
-					items.Push(RecordItem{
-						deviceId: try RequiredChildText(doc, itIdx, "DeviceID")
-						name: ChildText(doc, itIdx, "Name")
-						filePath: ChildText(doc, itIdx, "FilePath")
-						address: ChildText(doc, itIdx, "Address")
-						startTime: ChildText(doc, itIdx, "StartTime")
-						endTime: ChildText(doc, itIdx, "EndTime")
-						secrecy: ChildText(doc, itIdx, "Secrecy")
-						recordType: ChildText(doc, itIdx, "Type")
-					})
-					i += 1
+		let initCap = if sumNum > 0 && sumNum <= 256 {
+			sumNum
+		} else {
+			4
+		}
+		let items = List[RecordItem].WithCapacity(initCap)
+		if recordListIdx >= 0 {
+			var itCur = nodes[recordListIdx as I64].firstChild
+			var itGuard: I64 = 0
+			for itCur >= 0 && itCur as I64 < nodeCount && itGuard < nodeCount {
+				let itNode = nodes[itCur as I64]
+				match itNode.kind {
+					.Element => {
+						if itNode.name == "Item" {
+							var rDevId = ""
+							var rName = ""
+							var rPath = ""
+							var rAddr = ""
+							var rStart = ""
+							var rEnd = ""
+							var rSecrecy = ""
+							var rType = ""
+							var fc = itNode.firstChild
+							var fGuard: I64 = 0
+							for fc >= 0 && fc as I64 < nodeCount && fGuard < nodeCount {
+								let fnNode = nodes[fc as I64]
+								match fnNode.kind {
+									.Element => {
+										let ftag = fnNode.name
+										if ftag == "DeviceID" {
+											if rDevId.Len() == 0 {
+												rDevId = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Name" {
+											if rName.Len() == 0 {
+												rName = FastNodeText(doc, fc)
+											}
+										} else if ftag == "FilePath" {
+											if rPath.Len() == 0 {
+												rPath = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Address" {
+											if rAddr.Len() == 0 {
+												rAddr = FastNodeText(doc, fc)
+											}
+										} else if ftag == "StartTime" {
+											if rStart.Len() == 0 {
+												rStart = FastNodeText(doc, fc)
+											}
+										} else if ftag == "EndTime" {
+											if rEnd.Len() == 0 {
+												rEnd = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Secrecy" {
+											if rSecrecy.Len() == 0 {
+												rSecrecy = FastNodeText(doc, fc)
+											}
+										} else if ftag == "Type" {
+											if rType.Len() == 0 {
+												rType = FastNodeText(doc, fc)
+											}
+										}
+									}
+									_ => {}
+								}
+								fc = fnNode.nextSibling
+								fGuard += 1
+							}
+							if rDevId.Len() == 0 {
+								return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <DeviceID>"))
+							}
+							items.Push(RecordItem{
+								deviceId: rDevId
+								name: rName
+								filePath: rPath
+								address: rAddr
+								startTime: rStart
+								endTime: rEnd
+								secrecy: rSecrecy
+								recordType: rType
+							})
+						}
+					}
+					_ => {}
 				}
+				itCur = itNode.nextSibling
+				itGuard += 1
 			}
-			.None => {}
 		}
 		return .Ok(.RecordInfoResponse(RecordInfoResponse{
 			sn: sn
 			deviceId: deviceId
-			name: ChildText(doc, rootIdx, "Name")
+			name: nameText
 			sumNum: sumNum
 			items: items
 		}))
 	}
 	if rootName == "Control" && cmdType == "DeviceControl" {
-		let ptzHex = try RequiredChildText(doc, rootIdx, "PTZCmd")
+		if ptzHex.Len() == 0 {
+			return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <PTZCmd>"))
+		}
 		let ptz = try PtzCommand.DecodeHex(ptzHex)
 		return .Ok(.DeviceControlPtz(DeviceControlPtz{
 			sn: sn

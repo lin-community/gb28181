@@ -1,6 +1,6 @@
 [package]
 name = "gb28181"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin GB/T 28181-2016/2022 & GB 35114 video surveillance signaling and media protocol library: Sans-IO SIP core, MD5/SHA-256/SM3 Digest auth with replay guard, MANSCDP XML & 8-byte PTZ codec, GB28181 SDP, RFC 4571 & MPEG-PS over RTP muxer/demuxer, and smart-socket TCP/TLS/TLCP transport."
@@ -9,10 +9,10 @@ license = "Apache-2.0"
 
 [dependencies]
 "lin-community/asn1" = "^0.1.3"
-"lin-community/bytes" = "^0.3.6"
-"lin-community/gm" = "^0.3.1"
+"lin-community/bytes" = "^0.3.8"
+"lin-community/gm" = "^0.3.3"
 "lin-community/rtsp" = "^0.1.0"
-smart_socket = { pkg = "lin-community/smart-socket", version = "^0.2.3" }
+smart_socket = { pkg = "lin-community/smart-socket", version = "^0.2.6" }
 "lin-community/tlcp" = "^0.1.4"
 "lin-community/tls" = "^0.5.0"
 "lin-community/xml" = "^0.1.3"

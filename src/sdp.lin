@@ -100,7 +100,7 @@ fun ExtractSdpFormatLine(rawSdp: String) -> String {
 			lineEnd -= 1
 		}
 		if lineEnd - off >= 2 && b[off] == b'f' && b[off + 1] == b'=' {
-			return String.FromBytes(b[off + 2..lineEnd])
+			return rawSdp.Slice(off + 2, lineEnd)
 		}
 		off = if end < n { end + 1 } else { n }
 	}

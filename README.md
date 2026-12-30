@@ -4,10 +4,10 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin GB/T 28181-2016/2022 and GB 35114 video surveillance signaling and media protocol library. Built with a strict Sans-IO core and a target-gated (`BuildTarget.HAS_NET`) `smart-socket` TCP/TLS/TLCP transport adapter, directly reusing the Lin community protocol ecosystem with zero duplicated XML, RTP/SDP, GM, ASN.1, TLS, or socket stacks.
 
-- Requires **Lin `>=0.22.0`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
-- 100% pure memory-safe Lin (zero native FFI or external C bindings)
+- Requires **Lin `>=0.22.0-rc.1`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
+- 100% pure memory-safe Lin (zero native FFI or external C bindings, `0 unsafe`)
 - Reuses `lin-community/rtsp` (RTP/SDP), `lin-community/xml` (XXE-safe MANSCDP XML), `lin-community/gm` (SM2/SM3/SM4), `lin-community/asn1` (X.509/DER), `lin-community/bytes`, `lin-community/smart-socket`, `lin-community/tls`, and `lin-community/tlcp`
-- Cross-target clean (`0` warnings): `native`, `x86_64-linux`, and `wasm32-wasi` (Sans-IO core)
+- Cross-target clean (`0` warnings, `--include-tests`): `native`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, and `js-none` (Sans-IO core)
 
 ## Features
 
@@ -32,7 +32,7 @@ Add `gb28181` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/gb28181" = "^0.1.0"
+"lin-community/gb28181" = "^0.1.2"
 ```
 
 ## Quick Start
@@ -109,6 +109,18 @@ let frames = List[gb28181.ElementaryFrame].New()
 | `rtp_ps.lin` | `ElementaryCodec`, `ElementaryFrame`, `RtpPsPacket`, `DecodeRtpPsPacket`, `EncodeRtpPsPacket`, `EncodeRfc4571Frame`, `Rfc4571Framer`, `MuxElementaryToPs`, `PacketizePsToRtp`, `PsDemuxer` |
 | `state.lin` | `DeviceState`, `DeviceRecord`, `MediaDialogState`, `MediaDialog`, `GbServerConfig`, `GbServer`, `GbDeviceClient` |
 | `transport.lin` | (`HAS_NET`) `SipTcpProtocol`, `RtpTcpProtocol`, `ServerTransportSecurity`, `ClientTransportSecurity`, `WrapTlsCustomTransport`, `WrapTlcpCustomTransport`, `ConfigureServerSecurity`, `ConnectClientTransport`, `GbSipTcpServer`, `GbRtpTcpReceiver` |
+
+## Benchmarks
+
+Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0-rc.1` (`lin bench --opt speed --samples 5 --time 200ms .`):
+
+| Benchmark | `0.1.1` | `0.1.2` | Speedup | Throughput (`0.1.2`) | Allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchSipRequestParse` | `6.0 us` | `2.6 us` | `2.31x` | `131.6 MB/s` | `39 -> 3` |
+| `BenchSm3DigestCompute` | `12.7 us` | `9.8 us` | `1.30x` | `-` | `19 -> 1` |
+| `BenchManscdpCatalogXmlParse` | `74.6 us` | `18.3 us` | `4.08x` | `35.6 MB/s` | `334 -> 16` |
+| `BenchPtzCommandCodec` | `28.4 ns` | `27.7 ns` | `1.03x` | `275.1 MB/s` | `0 -> 0` |
+| `BenchMpegPsRtpDemux4K` | `6.0 us` | `2.9 us` | `2.07x` | `1.34 GB/s` | `19 -> 9` |
 
 ## License
 

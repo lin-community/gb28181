@@ -75,11 +75,15 @@ def GbError: Eq, ToString {
 // --- Shared internal safe helpers ---
 
 /// Overflow-safe bounds check verifying `[offset, offset + need)` fits inside `totalLen`.
+@Inline
+@NoGC
 fun HasBounds(totalLen: I64, offset: I64, need: I64) -> Bool {
 	offset >= 0 && need >= 0 && offset <= totalLen && need <= totalLen - offset
 }
 
 /// Returns `true` if `s` contains CR (`0x0D`), LF (`0x0A`), or NUL (`0x00`).
+@Inline
+@NoGC
 fun HasCrlfOrNul(s: String) -> Bool {
 	let raw = s.Bytes()
 	var i: I64 = 0
@@ -93,7 +97,8 @@ fun HasCrlfOrNul(s: String) -> Bool {
 	false
 }
 
-/// Trims leading and trailing ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
+/// Trims leading and trailing ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) without heap allocation.
+@Inline
 fun TrimAscii(s: String) -> String {
 	let raw = s.Bytes()
 	let n = raw.Len()
@@ -118,10 +123,12 @@ fun TrimAscii(s: String) -> String {
 	if start == 0 && end == n {
 		return s
 	}
-	String.FromBytes(raw[start..end])
+	s.Slice(start, end)
 }
 
 /// Strictly parses an unsigned decimal `U64` with overflow check.
+@Inline
+@NoGC
 fun ParseU64Strict(s: String) -> ?U64 {
 	let raw = s.Bytes()
 	let n = raw.Len()
@@ -131,6 +138,31 @@ fun ParseU64Strict(s: String) -> ?U64 {
 	var acc: U64 = 0u64
 	var i: I64 = 0
 	for i < n {
+		let b = raw[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as U64
+		if acc > (18446744073709551615u64 - d) / 10u64 {
+			return .None
+		}
+		acc = acc * 10u64 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Strictly parses an unsigned decimal `U64` directly from `raw[start..end]`.
+@Inline
+@NoGC
+fun ParseU64SliceStrict(raw: Slice[U8], start: I64, end: I64) -> ?U64 {
+	let n = end - start
+	if n <= 0 || n > 20 {
+		return .None
+	}
+	var acc: U64 = 0u64
+	var i = start
+	for i < end {
 		let b = raw[i]
 		if b < b'0' || b > b'9' {
 			return .None
@@ -163,7 +195,7 @@ fun ParseI64Strict(s: String) -> ?I64 {
 	if start >= raw.Len() {
 		return .None
 	}
-	let mag = match ParseU64Strict(String.FromBytes(raw[start..raw.Len()])) {
+	let mag = match ParseU64SliceStrict(raw, start, raw.Len()) {
 		.Some(v) => v
 		.None => return .None
 	}
@@ -180,6 +212,8 @@ fun ParseI64Strict(s: String) -> ?I64 {
 }
 
 /// Parses an unsigned hexadecimal `U64` (1..16 hex digits).
+@Inline
+@NoGC
 fun ParseHexU64Strict(s: String) -> ?U64 {
 	let raw = s.Bytes()
 	let n = raw.Len()
@@ -205,14 +239,27 @@ fun ParseHexU64Strict(s: String) -> ?U64 {
 	.Some(acc)
 }
 
+const HEX_LOWER_DIGITS: String = "0123456789abcdef"
+
 /// Formats `v` as an 8-character lowercase hexadecimal nonce-count string (e.g. `"00000001"`).
 fun FormatHex8(v: U64) -> String {
-	let buf = List[U8].WithCapacity(4)
-	bytes.AppendU32Be(buf, (v & 0xFFFFFFFFu64) as U32)
-	bytes.HexEncode(buf)
+	let hex = HEX_LOWER_DIGITS.Bytes()
+	let lo = (v & 0xFFFFFFFFu64) as U32
+	let buf: Array[U8, 8] = [
+		hex[((lo >> 28u32) & 0xFu32) as I64],
+		hex[((lo >> 24u32) & 0xFu32) as I64],
+		hex[((lo >> 20u32) & 0xFu32) as I64],
+		hex[((lo >> 16u32) & 0xFu32) as I64],
+		hex[((lo >> 12u32) & 0xFu32) as I64],
+		hex[((lo >> 8u32) & 0xFu32) as I64],
+		hex[((lo >> 4u32) & 0xFu32) as I64],
+		hex[(lo & 0xFu32) as I64],
+	]
+	String.FromBytes(buf.AsSlice())
 }
 
 /// Appends UTF-8 bytes of `s` onto `dst`.
+@Inline
 fun AppendStringBytes(dst: List[U8], s: String) {
 	let b = s.Bytes()
 	if b.Len() > 0 {
@@ -220,7 +267,7 @@ fun AppendStringBytes(dst: List[U8], s: String) {
 	}
 }
 
-/// Splits `s` on ASCII spaces/tabs, skipping empty tokens.
+/// Splits `s` on ASCII spaces/tabs, skipping empty tokens using zero-copy string slices.
 fun SplitWsTokens(s: String) -> List[String] {
 	let raw = s.Bytes()
 	let n = raw.Len()
@@ -235,16 +282,67 @@ fun SplitWsTokens(s: String) -> List[String] {
 			i += 1
 		}
 		if i > start {
-			out.Push(String.FromBytes(raw[start..i]))
+			out.Push(s.Slice(start, i))
 		}
 	}
 	out
 }
 
-/// Returns `true` if `a` and `b` are ASCII case-insensitively equal (via `bytes.AsciiLower`).
+/// Returns `true` if `a` and `b` are ASCII case-insensitively equal with zero allocations.
+@Inline
+@NoGC
 fun EqIgnoreCase(a: String, b: String) -> Bool {
-	if a.Len() != b.Len() {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	let n = ab.Len()
+	if n != bb.Len() {
 		return false
 	}
-	bytes.AsciiLower(a) == bytes.AsciiLower(b)
+	var i: I64 = 0
+	for i < n {
+		var ca = ab[i]
+		var cb = bb[i]
+		if ca != cb {
+			if ca >= b'A' && ca <= b'Z' {
+				ca += 32u8
+			}
+			if cb >= b'A' && cb <= b'Z' {
+				cb += 32u8
+			}
+			if ca != cb {
+				return false
+			}
+		}
+		i += 1
+	}
+	true
+}
+
+/// Returns `true` if `buf[start..end]` equals ASCII string `lit` ignoring case (zero allocations).
+@Inline
+@NoGC
+fun EqIgnoreCaseSlice(buf: Slice[U8], start: I64, end: I64, lit: String) -> Bool {
+	let lb = lit.Bytes()
+	let n = end - start
+	if n != lb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var ca = buf[start + i]
+		var cb = lb[i]
+		if ca != cb {
+			if ca >= b'A' && ca <= b'Z' {
+				ca += 32u8
+			}
+			if cb >= b'A' && cb <= b'Z' {
+				cb += 32u8
+			}
+			if ca != cb {
+				return false
+			}
+		}
+		i += 1
+	}
+	true
 }

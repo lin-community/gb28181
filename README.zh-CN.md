@@ -4,10 +4,10 @@
 
 纯 Lin 实现的 GB/T 28181-2016/2022 与 GB 35114 视频监控信令与媒体协议库。采用严格的 Sans-IO 协议核心与按目标条件编译（`BuildTarget.HAS_NET`）的 `smart-socket` TCP/TLS/TLCP 传输适配器，全面复用 Lin 社区既有协议库，零重复实现 XML、RTP/SDP、国密、ASN.1、TLS 或 Socket 引擎。
 
-- 最低要求：**Lin `>=0.22.0`**（[`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin)）
-- 100% 纯 Lin 内存安全实现（零原生 FFI 或外部 C 绑定）
+- 最低要求：**Lin `>=0.22.0-rc.1`**（[`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin)）
+- 100% 纯 Lin 内存安全实现（零原生 FFI 或外部 C 绑定，`0 unsafe`）
 - 直接复用 `lin-community/rtsp`（RTP/SDP）、`lin-community/xml`（禁 XXE 的 MANSCDP XML）、`lin-community/gm`（SM2/SM3/SM4）、`lin-community/asn1`（X.509/DER）、`lin-community/bytes`、`lin-community/smart-socket`、`lin-community/tls` 与 `lin-community/tlcp`
-- 跨目标零告警通过：`native`、`x86_64-linux`、`wasm32-wasi`（Sans-IO 核心）
+- 跨目标零告警通过（`--include-tests`）：`native`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi`、`js-none`（Sans-IO 核心）
 
 ## 核心特性
 
@@ -32,7 +32,7 @@
 
 ```toml
 [dependencies]
-"lin-community/gb28181" = "^0.1.0"
+"lin-community/gb28181" = "^0.1.2"
 ```
 
 ## 快速上手
@@ -109,6 +109,18 @@ let frames = List[gb28181.ElementaryFrame].New()
 | `rtp_ps.lin` | `ElementaryCodec`、`ElementaryFrame`、`RtpPsPacket`、`DecodeRtpPsPacket`、`EncodeRtpPsPacket`、`EncodeRfc4571Frame`、`Rfc4571Framer`、`MuxElementaryToPs`、`PacketizePsToRtp`、`PsDemuxer` |
 | `state.lin` | `DeviceState`、`DeviceRecord`、`MediaDialogState`、`MediaDialog`、`GbServerConfig`、`GbServer`、`GbDeviceClient` |
 | `transport.lin` | （`HAS_NET`）`SipTcpProtocol`、`RtpTcpProtocol`、`ServerTransportSecurity`、`ClientTransportSecurity`、`WrapTlsCustomTransport`、`WrapTlcpCustomTransport`、`ConfigureServerSecurity`、`ConnectClientTransport`、`GbSipTcpServer`、`GbRtpTcpReceiver` |
+
+## 基准测试
+
+实测环境：Apple Silicon（`aarch64-macos`），`Lin 0.22.0-rc.1`（`lin bench --opt speed --samples 5 --time 200ms .`）：
+
+| 基准项 | `0.1.1` | `0.1.2` | 加速比 | 吞吐（`0.1.2`） | 分配次数/次 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchSipRequestParse` | `6.0 us` | `2.6 us` | `2.31x` | `131.6 MB/s` | `39 -> 3` |
+| `BenchSm3DigestCompute` | `12.7 us` | `9.8 us` | `1.30x` | `-` | `19 -> 1` |
+| `BenchManscdpCatalogXmlParse` | `74.6 us` | `18.3 us` | `4.08x` | `35.6 MB/s` | `334 -> 16` |
+| `BenchPtzCommandCodec` | `28.4 ns` | `27.7 ns` | `1.03x` | `275.1 MB/s` | `0 -> 0` |
+| `BenchMpegPsRtpDemux4K` | `6.0 us` | `2.9 us` | `2.07x` | `1.34 GB/s` | `19 -> 9` |
 
 ## 许可证
 

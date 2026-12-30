@@ -13,7 +13,7 @@
 //! - `transport.lin`: `@file:When(BuildTarget.HAS_NET)` `smart-socket` SIP/TCP & RTP/TCP adapter with `tls`/`tlcp` hooks
 
 /// Package version matching `lin.toml`.
-pub const VERSION: String = "0.1.0"
+pub const VERSION: String = "0.1.2"
 
 /// Standard SIP protocol version string.
 pub const SIP_VERSION: String = "SIP/2.0"
