@@ -1,0 +1,324 @@
+//! Sans-IO GB/T 28181 platform server state machine: registration, Digest auth, Keepalive sweeps,
+//! and inbound SIP request handling.
+
+/// Sans-IO GB/T 28181 SIP server managing authentication, registration, heartbeats, catalog, and media dialogs.
+pub struct GbServer {
+	pub config: GbServerConfig
+	nonces: DigestNonceStore
+	devicePasswords: Map[String, String]
+	devices: Map[String, DeviceRecord]
+	dialogs: Map[String, MediaDialog]
+	seqCounter: U32
+}
+
+def GbServer {
+	/// Creates a new Sans-IO `GbServer`.
+	pub fun New(config: GbServerConfig, nonceSecret: String) -> GbServer {
+		GbServer{
+			config: config
+			nonces: DigestNonceStore.New(nonceSecret, config.nonceTtlSec, 4096)
+			devicePasswords: Map[String, String].New()
+			devices: Map[String, DeviceRecord].New()
+			dialogs: Map[String, MediaDialog].New()
+			seqCounter: 100u32
+		}
+	}
+
+	/// Configures an explicit per-device SIP Digest password.
+	pub fun SetDevicePassword(var self, deviceId: String, password: String) {
+		self.devicePasswords.Set(deviceId, password)
+	}
+
+	fun LookupPassword(self, deviceId: String) -> String {
+		match self.devicePasswords.Get(deviceId) {
+			.Some(p) => p
+			.None => self.config.defaultPassword
+		}
+	}
+
+	/// Returns the `DeviceRecord` for `deviceId`, if registered.
+	pub fun GetDevice(self, deviceId: String) -> ?DeviceRecord {
+		self.devices.Get(deviceId)
+	}
+
+	/// Returns the total number of tracked devices.
+	pub fun DeviceCount(self) -> I64 {
+		self.devices.Len()
+	}
+
+	/// Returns the `MediaDialog` for `callId`, if present.
+	pub fun GetDialog(self, callId: String) -> ?MediaDialog {
+		self.dialogs.Get(callId)
+	}
+
+	/// Returns all catalog channels registered under `deviceId`.
+	pub fun ListChannels(self, deviceId: String) -> List[CatalogItem] {
+		let out = List[CatalogItem].New()
+		match self.devices.Get(deviceId) {
+			.Some(dev) => {
+				for _, ch in dev.channels {
+					out.Push(ch)
+				}
+			}
+			.None => {}
+		}
+		out
+	}
+
+	/// Sweeps device registration expiries and Keepalive heartbeat timeouts at `nowSec`.
+	///
+	/// Returns the list of device IDs whose state transitioned to `.Expired` or `.Offline`.
+	pub fun SweepTimeouts(var self, nowSec: I64) -> List[String] {
+		_ = self.nonces.PurgeExpired(nowSec)
+		let transitioned = List[String].New()
+		for id, rec in self.devices {
+			var cur = rec
+			if cur.status != .Registered {
+				continue
+			}
+			if nowSec >= cur.registeredAtSec + cur.expiresSec {
+				cur.status = .Expired
+				self.devices.Set(id, cur)
+				transitioned.Push(id)
+			} else if nowSec - cur.lastKeepaliveSec > cur.keepaliveTimeoutSec {
+				cur.status = .Offline
+				self.devices.Set(id, cur)
+				transitioned.Push(id)
+			}
+		}
+		transitioned
+	}
+
+	/// Processes an incoming SIP request from a GB/T 28181 device and returns the SIP response to send back.
+	pub fun HandleRequest(var self, req: SipRequest, remoteAddr: String, nowSec: I64) -> SipResponse ! GbError {
+		match req.method {
+			.Register => self.HandleRegister(req, remoteAddr, nowSec)
+			.Message => self.HandleMessage(req, nowSec)
+			.Notify => self.HandleMessage(req, nowSec)
+			.Bye => self.HandleBye(req)
+			.Options => .Ok(SipResponse.FromRequest(req, 200u16, "OK"))
+			_ => .Ok(SipResponse.FromRequest(req, 405u16, "Method Not Allowed"))
+		}
+	}
+
+	fun BuildUnauthorizedChallenge(var self, req: SipRequest, stale: Bool, nowSec: I64) -> SipResponse ! GbError {
+		var ch = try self.nonces.IssueChallenge(
+			self.config.realm,
+			self.config.digestAlgorithm,
+			self.config.requireQop,
+			nowSec,
+		)
+		ch.stale = stale
+		let wwwAuth = try FormatDigestChallenge(ch)
+		var resp = SipResponse.FromRequest(req, 401u16, "Unauthorized")
+		resp.SetHeader("WWW-Authenticate", wwwAuth)
+		.Ok(resp)
+	}
+
+	fun UpsertDeviceRegistration(
+		var self,
+		deviceId: String,
+		remoteAddr: String,
+		contact: String,
+		expiresSec: I64,
+		nowSec: I64,
+	) -> Bool {
+		match self.devices.Get(deviceId) {
+			.Some(prev) => {
+				var updated = prev
+				updated.remoteAddr = remoteAddr
+				updated.contactUri = contact
+				updated.expiresSec = expiresSec
+				updated.registeredAtSec = nowSec
+				updated.lastKeepaliveSec = nowSec
+				updated.status = .Registered
+				self.devices.Set(deviceId, updated)
+				true
+			}
+			.None => {
+				if self.devices.Len() >= self.config.maxDevices {
+					return false
+				}
+				self.devices.Set(deviceId, DeviceRecord{
+					deviceId: deviceId
+					remoteAddr: remoteAddr
+					contactUri: contact
+					expiresSec: expiresSec
+					registeredAtSec: nowSec
+					lastKeepaliveSec: nowSec
+					keepaliveTimeoutSec: self.config.keepaliveTimeoutSec
+					status: .Registered
+					manufacturer: ""
+					model: ""
+					firmware: ""
+					channels: Map[String, CatalogItem].New()
+					recentAlarms: List[AlarmNotify].New()
+				})
+				true
+			}
+		}
+	}
+
+	fun HandleRegister(var self, req: SipRequest, remoteAddr: String, nowSec: I64) -> SipResponse ! GbError {
+		let fromHdr = match req.Header("From") {
+			.Some(v) => v
+			.None => return .Ok(SipResponse.FromRequest(req, 400u16, "Bad Request"))
+		}
+		let deviceId = match ExtractDeviceIdFromHeader(fromHdr) {
+			.Some(id) => id
+			.None => return .Ok(SipResponse.FromRequest(req, 400u16, "Bad Request"))
+		}
+
+		// Step 1: No Authorization header -> issue 401 Unauthorized Digest challenge
+		let authHdr = match req.Header("Authorization") {
+			.Some(v) => v
+			.None => return self.BuildUnauthorizedChallenge(req, false, nowSec)
+		}
+
+		// Step 2: Parse & verify Authorization with constant-time compare + expiry + monotonic nc replay guard
+		let cred = match ParseDigestCredentials(authHdr) {
+			.Ok(c) => c
+			.Err(_) => return self.BuildUnauthorizedChallenge(req, false, nowSec)
+		}
+		if cred.username != deviceId {
+			return .Ok(SipResponse.FromRequest(req, 403u16, "Forbidden"))
+		}
+		let password = self.LookupPassword(deviceId)
+		match self.nonces.Verify(cred, .Register, password, nowSec) {
+			.Ok(_) => {}
+			.Err(e) => {
+				if e.kind == .NonceExpired {
+					return self.BuildUnauthorizedChallenge(req, true, nowSec)
+				}
+				if e.kind == .ReplayDetected {
+					return .Ok(SipResponse.FromRequest(req, 403u16, "Forbidden (Replay Detected)"))
+				}
+				return .Ok(SipResponse.FromRequest(req, 403u16, "Forbidden"))
+			}
+		}
+
+		// Step 3: Registration expiry / unregistration (`Expires: 0`)
+		var expiresSec = self.config.defaultExpiresSec
+		match req.Header("Expires") {
+			.Some(expStr) => {
+				match ParseU64Strict(TrimAscii(expStr)) {
+					.Some(v) => {
+						expiresSec = v as I64
+					}
+					.None => return .Ok(SipResponse.FromRequest(req, 400u16, "Bad Request"))
+				}
+			}
+			.None => {}
+		}
+
+		let contact = match req.Header("Contact") {
+			.Some(c) => c
+			.None => "<sip:" + deviceId + "@" + remoteAddr + ">"
+		}
+
+		if expiresSec == 0 {
+			_ = self.devices.Delete(deviceId)
+		} else if !self.UpsertDeviceRegistration(deviceId, remoteAddr, contact, expiresSec, nowSec) {
+			return .Ok(SipResponse.FromRequest(req, 503u16, "Service Unavailable"))
+		}
+
+		var ok = SipResponse.FromRequest(req, 200u16, "OK")
+		ok.SetHeader("Contact", contact)
+		ok.SetHeader("Expires", expiresSec.ToString())
+		.Ok(ok)
+	}
+
+	fun ApplyKeepalive(var self, ka: KeepaliveNotify, nowSec: I64) -> Bool {
+		match self.devices.Get(ka.deviceId) {
+			.Some(prev) => {
+				var updated = prev
+				updated.lastKeepaliveSec = nowSec
+				if updated.status != .Expired {
+					updated.status = .Registered
+				}
+				self.devices.Set(ka.deviceId, updated)
+				true
+			}
+			.None => false
+		}
+	}
+
+	fun ApplyCatalogResponse(var self, cat: CatalogResponse) -> Bool {
+		match self.devices.Get(cat.deviceId) {
+			.Some(prev) => {
+				let updated = prev
+				var i: I64 = 0
+				for i < cat.items.Len() {
+					let item = cat.items[i]
+					updated.channels.Set(item.deviceId, item)
+					i += 1
+				}
+				self.devices.Set(cat.deviceId, updated)
+				true
+			}
+			.None => false
+		}
+	}
+
+	fun HandleMessage(var self, req: SipRequest, nowSec: I64) -> SipResponse ! GbError {
+		if req.body.Len() == 0 {
+			return .Ok(SipResponse.FromRequest(req, 200u16, "OK"))
+		}
+		let parsed = match ParseManscdpXml(req.body) {
+			.Ok(m) => m
+			.Err(_) => return .Ok(SipResponse.FromRequest(req, 400u16, "Bad MANSCDP XML"))
+		}
+		match parsed {
+			.Keepalive(ka) => {
+				if !self.ApplyKeepalive(ka, nowSec) {
+					return .Ok(SipResponse.FromRequest(req, 403u16, "Device Not Registered"))
+				}
+			}
+			.CatalogResponse(cat) => {
+				if !self.ApplyCatalogResponse(cat) {
+					return .Ok(SipResponse.FromRequest(req, 404u16, "Not Found"))
+				}
+			}
+			.DeviceInfoResponse(info) => {
+				match self.devices.Get(info.deviceId) {
+					.Some(prev) => {
+						var updated = prev
+						updated.manufacturer = info.manufacturer
+						updated.model = info.model
+						updated.firmware = info.firmware
+						self.devices.Set(info.deviceId, updated)
+					}
+					.None => {}
+				}
+			}
+			.Alarm(al) => {
+				match self.devices.Get(al.deviceId) {
+					.Some(prev) => {
+						let updated = prev
+						if updated.recentAlarms.Len() >= 64 {
+							updated.recentAlarms.Clear()
+						}
+						updated.recentAlarms.Push(al)
+						self.devices.Set(al.deviceId, updated)
+					}
+					.None => {}
+				}
+			}
+			_ => {}
+		}
+		.Ok(SipResponse.FromRequest(req, 200u16, "OK"))
+	}
+
+	fun HandleBye(var self, req: SipRequest) -> SipResponse ! GbError {
+		let callId = req.CallId()
+		match self.dialogs.Get(callId) {
+			.Some(prev) => {
+				var updated = prev
+				updated.state = .Terminated
+				self.dialogs.Set(callId, updated)
+				.Ok(SipResponse.FromRequest(req, 200u16, "OK"))
+			}
+			.None => .Ok(SipResponse.FromRequest(req, 481u16, "Call/Transaction Does Not Exist"))
+		}
+	}
+}

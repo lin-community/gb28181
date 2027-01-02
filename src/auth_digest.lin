@@ -1,0 +1,290 @@
+//! HTTP Digest computation (`MD5`, `SHA-256`, `SM3`), constant-time verification,
+//! and challenge response signing.
+
+import bytes
+import gm
+import std.crypto
+import std.hash
+
+// --- Pure-Lin RFC 1321 MD5 (for RFC 2617 SIP Digest compatibility) ---
+
+fun Md5Rotl32(x: U32, s: U32) -> U32 {
+	(x << s) | (x >> (32u32 - s))
+}
+
+const MD5_K: Array[U32, 64] = [
+	0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32, 0xf57c0fafu32, 0x4787c62au32,
+	0xa8304613u32, 0xfd469501u32, 0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+	0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32, 0xf61e2562u32, 0xc040b340u32,
+	0x265e5a51u32, 0xe9b6c7aau32, 0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+	0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32, 0xa9e3e905u32, 0xfcefa3f8u32,
+	0x676f02d9u32, 0x8d2a4c8au32, 0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+	0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32, 0x289b7ec6u32, 0xeaa127fau32,
+	0xd4ef3085u32, 0x04881d05u32, 0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+	0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32, 0x655b59c3u32, 0x8f0ccc92u32,
+	0xffeff47du32, 0x85845dd1u32, 0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+	0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+]
+
+const MD5_S: Array[U32, 64] = [
+	7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32,
+	17u32, 22u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+	5u32, 9u32, 14u32, 20u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32,
+	16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+	6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+]
+
+/// Computes the 16-byte RFC 1321 MD5 digest of `data` (used only for legacy RFC 2617 Digest interop).
+pub fun Md5Sum(data: Slice[U8]) -> Array[U8, 16] {
+	let n = data.Len()
+	let bitLen = n as U64 * 8u64
+	let rem = (n + 1) % 64
+	let padZeros = if rem <= 56 { 56 - rem } else { 120 - rem }
+	let totalLen = n + 1 + padZeros + 8
+	let msg = List[U8].WithCapacity(totalLen)
+	if n > 0 {
+		msg.AppendSlice(data)
+	}
+	msg.Push(0x80u8)
+	var z: I64 = 0
+	for z < padZeros {
+		msg.Push(0u8)
+		z += 1
+	}
+	bytes.AppendU64Le(msg, bitLen)
+
+	var a0: U32 = 0x67452301u32
+	var b0: U32 = 0xefcdab89u32
+	var c0: U32 = 0x98badcfeu32
+	var d0: U32 = 0x10325476u32
+
+	let ms = msg.AsSlice()
+	var m: Array[U32, 16] = Array.Zero()
+	var off: I64 = 0
+	for off < totalLen {
+		var wi: I64 = 0
+		for wi < 16 {
+			let bOff = off + wi * 4
+			m[wi] = (ms[bOff] as U32) | ((ms[bOff + 1] as U32) << 8u32) |
+				((ms[bOff + 2] as U32) << 16u32) | ((ms[bOff + 3] as U32) << 24u32)
+			wi += 1
+		}
+		var a = a0
+		var b = b0
+		var c = c0
+		var d = d0
+		var i: I64 = 0
+		for i < 64 {
+			var f: U32 = 0u32
+			var g: I64 = 0
+			if i < 16 {
+				f = (b & c) | (~b & d)
+				g = i
+			} else if i < 32 {
+				f = (d & b) | (~d & c)
+				g = (5 * i + 1) % 16
+			} else if i < 48 {
+				f = b ^ c ^ d
+				g = (3 * i + 5) % 16
+			} else {
+				f = c ^ (b | ~d)
+				g = 7 * i % 16
+			}
+			let tmp = d
+			d = c
+			c = b
+			b = b + Md5Rotl32(a + f + MD5_K[i] + m[g], MD5_S[i])
+			a = tmp
+			i += 1
+		}
+		a0 = a0 + a
+		b0 = b0 + b
+		c0 = c0 + c
+		d0 = d0 + d
+		off += 64
+	}
+
+	var out: Array[U8, 16] = Array.Zero()
+	out[0] = (a0 & 0xFFu32) as U8
+	out[1] = ((a0 >> 8u32) & 0xFFu32) as U8
+	out[2] = ((a0 >> 16u32) & 0xFFu32) as U8
+	out[3] = ((a0 >> 24u32) & 0xFFu32) as U8
+	out[4] = (b0 & 0xFFu32) as U8
+	out[5] = ((b0 >> 8u32) & 0xFFu32) as U8
+	out[6] = ((b0 >> 16u32) & 0xFFu32) as U8
+	out[7] = ((b0 >> 24u32) & 0xFFu32) as U8
+	out[8] = (c0 & 0xFFu32) as U8
+	out[9] = ((c0 >> 8u32) & 0xFFu32) as U8
+	out[10] = ((c0 >> 16u32) & 0xFFu32) as U8
+	out[11] = ((c0 >> 24u32) & 0xFFu32) as U8
+	out[12] = (d0 & 0xFFu32) as U8
+	out[13] = ((d0 >> 8u32) & 0xFFu32) as U8
+	out[14] = ((d0 >> 16u32) & 0xFFu32) as U8
+	out[15] = ((d0 >> 24u32) & 0xFFu32) as U8
+	out
+}
+
+/// Encodes a 32-byte digest into a 64-byte lowercase ASCII hex stack array with zero heap allocation.
+@NoGC
+fun HexEncodeFixed32(digest: Array[U8, 32]) -> Array[U8, 64] {
+	let hex = HEX_LOWER_DIGITS.Bytes()
+	var out: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		let b = digest[i]
+		out[i * 2] = hex[(b >> 4u8) as I64]
+		out[i * 2 + 1] = hex[(b & 0x0Fu8) as I64]
+		i += 1
+	}
+	out
+}
+
+/// Computes lowercase hex digest of `text` using the selected `DigestAlgorithm`.
+pub fun DigestHexString(alg: DigestAlgorithm, text: String) -> String {
+	match alg {
+		.Md5 => {
+			let d = Md5Sum(text.Bytes())
+			bytes.HexEncodeSlice(d.AsSlice())
+		}
+		.Sha256 => hash.Sha256Hex(text.Bytes())
+		.Sm3 => gm.Sm3HexString(text)
+	}
+}
+
+/// Computes the expected HTTP Digest response hex string (RFC 2617 / RFC 7616 / GB/T 28181-2022 SM3).
+pub fun ComputeDigestResponse(
+	username: String,
+	realm: String,
+	password: String,
+	method: String,
+	uri: String,
+	nonce: String,
+	qop: String,
+	nc: String,
+	cnonce: String,
+	algorithm: DigestAlgorithm,
+) -> String ! GbError {
+	let hasQop = qop.Len() > 0
+	if hasQop {
+		if !EqIgnoreCase(qop, "auth") {
+			return .Err(GbError.New(.AuthFailed, "auth: unsupported Digest qop: " + qop))
+		}
+		if nc.Len() != 8 || cnonce.Len() == 0 {
+			return .Err(GbError.New(.AuthFailed, "auth: qop=auth requires 8-hex-digit nc and non-empty cnonce"))
+		}
+	}
+	match algorithm {
+		.Sm3 => {
+			let colon: Array[U8, 1] = [b':']
+			let colonSl = colon.AsSlice()
+			var h = gm.Sm3Hasher.New()
+			h.WriteSlice(username.Bytes())
+			h.WriteSlice(colonSl)
+			h.WriteSlice(realm.Bytes())
+			h.WriteSlice(colonSl)
+			h.WriteSlice(password.Bytes())
+			let ha1 = HexEncodeFixed32(h.FinalizeArray())
+
+			h.Reset()
+			h.WriteSlice(method.Bytes())
+			h.WriteSlice(colonSl)
+			h.WriteSlice(uri.Bytes())
+			let ha2 = HexEncodeFixed32(h.FinalizeArray())
+
+			h.Reset()
+			h.WriteSlice(ha1.AsSlice())
+			h.WriteSlice(colonSl)
+			h.WriteSlice(nonce.Bytes())
+			if hasQop {
+				h.WriteSlice(colonSl)
+				h.WriteSlice(nc.Bytes())
+				h.WriteSlice(colonSl)
+				h.WriteSlice(cnonce.Bytes())
+				h.WriteSlice(":auth:".Bytes())
+			} else {
+				h.WriteSlice(colonSl)
+			}
+			h.WriteSlice(ha2.AsSlice())
+			return .Ok(h.FinalizeHex())
+		}
+		_ => {}
+	}
+	let ha1 = DigestHexString(algorithm, username + ":" + realm + ":" + password)
+	let ha2 = DigestHexString(algorithm, method + ":" + uri)
+	if !hasQop {
+		return .Ok(DigestHexString(algorithm, ha1 + ":" + nonce + ":" + ha2))
+	}
+	.Ok(DigestHexString(algorithm, ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":auth:" + ha2))
+}
+
+/// Constant-time verification of a Digest response string against an expected lowercase hex digest.
+pub fun ConstantTimeCompareDigest(actual: String, expected: String) -> Bool {
+	let ab = actual.Bytes()
+	let eb = expected.Bytes()
+	let n = ab.Len()
+	if n != eb.Len() {
+		return false
+	}
+	if n <= 64 {
+		var aa: Array[U8, 64] = Array.Zero()
+		var ea: Array[U8, 64] = Array.Zero()
+		var i: I64 = 0
+		for i < n {
+			let ca = ab[i]
+			aa[i] = if ca >= b'A' && ca <= b'Z' {
+				ca + 32u8
+			} else {
+				ca
+			}
+			let cb = eb[i]
+			ea[i] = if cb >= b'A' && cb <= b'Z' {
+				cb + 32u8
+			} else {
+				cb
+			}
+			i += 1
+		}
+		return crypto.ConstantTimeEq(aa.AsSlice()[0..n], ea.AsSlice()[0..n])
+	}
+	let normActual = bytes.AsciiLower(actual)
+	let normExpected = bytes.AsciiLower(expected)
+	crypto.ConstantTimeEq(normActual.Bytes(), normExpected.Bytes())
+}
+
+/// Builds signed `DigestCredentials` answering a `DigestChallenge`.
+pub fun AnswerDigestChallenge(
+	challenge: DigestChallenge,
+	username: String,
+	password: String,
+	method: SipMethod,
+	uri: String,
+	nc: U64,
+	cnonce: String,
+) -> DigestCredentials ! GbError {
+	let qopUse = if challenge.qop.Len() > 0 { "auth" } else { "" }
+	let ncHex = if qopUse.Len() > 0 { FormatHex8(nc) } else { "" }
+	let resp = try ComputeDigestResponse(
+		username,
+		challenge.realm,
+		password,
+		method.ToString(),
+		uri,
+		challenge.nonce,
+		qopUse,
+		ncHex,
+		cnonce,
+		challenge.algorithm,
+	)
+	.Ok(DigestCredentials{
+		username: username
+		realm: challenge.realm
+		nonce: challenge.nonce
+		uri: uri
+		response: resp
+		algorithm: challenge.algorithm
+		qop: qopUse
+		nc: ncHex
+		cnonce: cnonce
+		opaque: challenge.opaque
+	})
+}

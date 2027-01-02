@@ -1,0 +1,250 @@
+//! Strict MANSCDP XML document encoders delegating to `xml.XmlWriter`.
+
+import xml
+
+fun WriteTextElem(var w: xml.XmlWriter, tag: String, val: String) -> Unit ! GbError {
+	match w.StartElementNoAttrs(tag) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	if val.Len() > 0 {
+		match w.WriteText(val) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlErr(e))
+		}
+	}
+	match w.EndElementNamed(tag) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapXmlErr(e))
+	}
+}
+
+fun WriteOptTextElem(var w: xml.XmlWriter, tag: String, val: String) -> Unit ! GbError {
+	if val.Len() == 0 {
+		return .Ok(.())
+	}
+	WriteTextElem(var w, tag, val)
+}
+
+fun StartManscdpRoot(
+	var w: xml.XmlWriter,
+	rootTag: String,
+	cmdType: String,
+	sn: U32,
+	deviceId: String,
+) -> Unit ! GbError {
+	match w.WriteXmlDecl() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	match w.StartElementNoAttrs(rootTag) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	try WriteTextElem(var w, "CmdType", cmdType)
+	try WriteTextElem(var w, "SN", sn.ToString())
+	try WriteTextElem(var w, "DeviceID", deviceId)
+	.Ok(.())
+}
+
+fun FinishManscdpRoot(var w: xml.XmlWriter, rootTag: String) -> String ! GbError {
+	match w.EndElementNamed(rootTag) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	match w.Finish() {
+		.Ok(s) => .Ok(s)
+		.Err(e) => .Err(MapXmlErr(e))
+	}
+}
+
+/// Builds a MANSCDP Keepalive XML document using `xml.XmlWriter`.
+pub fun BuildKeepaliveXml(msg: KeepaliveNotify) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Notify", "Keepalive", msg.sn, msg.deviceId)
+	try WriteTextElem(var w, "Status", if msg.status.Len() > 0 {
+		msg.status
+	} else {
+		"OK"
+	})
+	FinishManscdpRoot(var w, "Notify")
+}
+
+/// Builds a MANSCDP Catalog query XML document using `xml.XmlWriter`.
+pub fun BuildCatalogQueryXml(q: CatalogQuery) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Query", "Catalog", q.sn, q.deviceId)
+	FinishManscdpRoot(var w, "Query")
+}
+
+/// Builds a MANSCDP Catalog response XML document using `xml.XmlWriter`.
+pub fun BuildCatalogResponseXml(resp: CatalogResponse) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Response", "Catalog", resp.sn, resp.deviceId)
+	let sumNum = if resp.sumNum > 0 {
+		resp.sumNum
+	} else {
+		resp.items.Len()
+	}
+	try WriteTextElem(var w, "SumNum", sumNum.ToString())
+	let listAttrs: List[xml.XmlAttribute] = [
+		xml.XmlAttribute{ name: "Num"; value: resp.items.Len().ToString() },
+	]
+	match w.StartElement("DeviceList", listAttrs) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	var i: I64 = 0
+	for i < resp.items.Len() {
+		let it = resp.items[i]
+		match w.StartElementNoAttrs("Item") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlErr(e))
+		}
+		try WriteTextElem(var w, "DeviceID", it.deviceId)
+		try WriteTextElem(var w, "Name", it.name)
+		try WriteOptTextElem(var w, "Manufacturer", it.manufacturer)
+		try WriteOptTextElem(var w, "Model", it.model)
+		try WriteOptTextElem(var w, "Owner", it.owner)
+		try WriteOptTextElem(var w, "CivilCode", it.civilCode)
+		try WriteOptTextElem(var w, "Address", it.address)
+		try WriteOptTextElem(var w, "Parental", it.parental)
+		try WriteOptTextElem(var w, "ParentID", it.parentId)
+		try WriteOptTextElem(var w, "SafetyWay", it.safetyWay)
+		try WriteOptTextElem(var w, "RegisterWay", it.registerWay)
+		try WriteOptTextElem(var w, "Secrecy", it.secrecy)
+		try WriteOptTextElem(var w, "Status", it.status)
+		try WriteOptTextElem(var w, "Longitude", it.longitude)
+		try WriteOptTextElem(var w, "Latitude", it.latitude)
+		match w.EndElementNamed("Item") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlErr(e))
+		}
+		i += 1
+	}
+	match w.EndElementNamed("DeviceList") {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	FinishManscdpRoot(var w, "Response")
+}
+
+/// Builds a MANSCDP DeviceInfo query XML document.
+pub fun BuildDeviceInfoQueryXml(q: DeviceInfoQuery) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Query", "DeviceInfo", q.sn, q.deviceId)
+	FinishManscdpRoot(var w, "Query")
+}
+
+/// Builds a MANSCDP DeviceInfo response XML document.
+pub fun BuildDeviceInfoResponseXml(r: DeviceInfoResponse) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Response", "DeviceInfo", r.sn, r.deviceId)
+	try WriteOptTextElem(var w, "DeviceName", r.deviceName)
+	try WriteTextElem(var w, "Result", r.result)
+	try WriteOptTextElem(var w, "Manufacturer", r.manufacturer)
+	try WriteOptTextElem(var w, "Model", r.model)
+	try WriteOptTextElem(var w, "Firmware", r.firmware)
+	if r.channel > 0 {
+		try WriteTextElem(var w, "Channel", r.channel.ToString())
+	}
+	FinishManscdpRoot(var w, "Response")
+}
+
+/// Builds a MANSCDP DeviceStatus query XML document.
+pub fun BuildDeviceStatusQueryXml(q: DeviceStatusQuery) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Query", "DeviceStatus", q.sn, q.deviceId)
+	FinishManscdpRoot(var w, "Query")
+}
+
+/// Builds a MANSCDP DeviceStatus response XML document.
+pub fun BuildDeviceStatusResponseXml(r: DeviceStatusResponse) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Response", "DeviceStatus", r.sn, r.deviceId)
+	try WriteTextElem(var w, "Result", r.result)
+	try WriteTextElem(var w, "Online", r.online)
+	try WriteTextElem(var w, "Status", r.status)
+	try WriteOptTextElem(var w, "Encode", r.encode)
+	try WriteOptTextElem(var w, "Record", r.record)
+	try WriteOptTextElem(var w, "DeviceTime", r.deviceTime)
+	FinishManscdpRoot(var w, "Response")
+}
+
+/// Builds a MANSCDP Alarm notify XML document.
+pub fun BuildAlarmNotifyXml(a: AlarmNotify) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Notify", "Alarm", a.sn, a.deviceId)
+	try WriteTextElem(var w, "AlarmPriority", a.alarmPriority)
+	try WriteTextElem(var w, "AlarmMethod", a.alarmMethod)
+	try WriteTextElem(var w, "AlarmTime", a.alarmTime)
+	try WriteOptTextElem(var w, "AlarmDescription", a.alarmDescription)
+	try WriteOptTextElem(var w, "Longitude", a.longitude)
+	try WriteOptTextElem(var w, "Latitude", a.latitude)
+	FinishManscdpRoot(var w, "Notify")
+}
+
+/// Builds a MANSCDP RecordInfo query XML document.
+pub fun BuildRecordInfoQueryXml(q: RecordInfoQuery) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Query", "RecordInfo", q.sn, q.deviceId)
+	try WriteTextElem(var w, "StartTime", q.startTime)
+	try WriteTextElem(var w, "EndTime", q.endTime)
+	try WriteOptTextElem(var w, "Type", q.recordType)
+	FinishManscdpRoot(var w, "Query")
+}
+
+/// Builds a MANSCDP RecordInfo response XML document.
+pub fun BuildRecordInfoResponseXml(r: RecordInfoResponse) -> String ! GbError {
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Response", "RecordInfo", r.sn, r.deviceId)
+	try WriteOptTextElem(var w, "Name", r.name)
+	let sumNum = if r.sumNum > 0 {
+		r.sumNum
+	} else {
+		r.items.Len()
+	}
+	try WriteTextElem(var w, "SumNum", sumNum.ToString())
+	let listAttrs: List[xml.XmlAttribute] = [
+		xml.XmlAttribute{ name: "Num"; value: r.items.Len().ToString() },
+	]
+	match w.StartElement("RecordList", listAttrs) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	var i: I64 = 0
+	for i < r.items.Len() {
+		let it = r.items[i]
+		match w.StartElementNoAttrs("Item") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlErr(e))
+		}
+		try WriteTextElem(var w, "DeviceID", it.deviceId)
+		try WriteTextElem(var w, "Name", it.name)
+		try WriteOptTextElem(var w, "FilePath", it.filePath)
+		try WriteOptTextElem(var w, "Address", it.address)
+		try WriteTextElem(var w, "StartTime", it.startTime)
+		try WriteTextElem(var w, "EndTime", it.endTime)
+		try WriteOptTextElem(var w, "Secrecy", it.secrecy)
+		try WriteOptTextElem(var w, "Type", it.recordType)
+		match w.EndElementNamed("Item") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlErr(e))
+		}
+		i += 1
+	}
+	match w.EndElementNamed("RecordList") {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	FinishManscdpRoot(var w, "Response")
+}
+
+/// Builds a MANSCDP `DeviceControl` PTZ XML document, encoding `ptz` with validated checksum.
+pub fun BuildDeviceControlPtzXml(sn: U32, deviceId: String, ptz: PtzCommand) -> String ! GbError {
+	let hexCmd = try ptz.EncodeHex()
+	var w = xml.XmlWriter.NewWith(ManscdpXmlLimits())
+	try StartManscdpRoot(var w, "Control", "DeviceControl", sn, deviceId)
+	try WriteTextElem(var w, "PTZCmd", hexCmd)
+	FinishManscdpRoot(var w, "Control")
+}

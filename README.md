@@ -4,26 +4,26 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin GB/T 28181-2016/2022 and GB 35114 video surveillance signaling and media protocol library. Built with a strict Sans-IO core and a target-gated (`BuildTarget.HAS_NET`) `smart-socket` TCP/TLS/TLCP transport adapter, directly reusing the Lin community protocol ecosystem with zero duplicated XML, RTP/SDP, GM, ASN.1, TLS, or socket stacks.
 
-- Requires **Lin `>=0.22.0-rc.1`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
+- Requires **Lin `>=0.22.0`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
 - 100% pure memory-safe Lin (zero native FFI or external C bindings, `0 unsafe`)
 - Reuses `lin-community/rtsp` (RTP/SDP), `lin-community/xml` (XXE-safe MANSCDP XML), `lin-community/gm` (SM2/SM3/SM4), `lin-community/asn1` (X.509/DER), `lin-community/bytes`, `lin-community/smart-socket`, `lin-community/tls`, and `lin-community/tlcp`
 - Cross-target clean (`0` warnings, `--include-tests`): `native`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, and `js-none` (Sans-IO core)
 
 ## Features
 
-1. **Sans-IO SIP Signaling Core (`sip.lin`, `state.lin`)**:
+1. **Sans-IO SIP Signaling Core (`sip.lin`, `sip_message.lin`, `sip_parse.lin`, `state*.lin`)**:
    - Strict RFC 3261 / GB/T 28181 parser & encoder (`REGISTER`, `INVITE`, `ACK`, `BYE`, `MESSAGE`, `SUBSCRIBE`, `NOTIFY`, `CANCEL`, `OPTIONS`) with compact header expansion, CRLF framing safety, duplicate `Content-Length` smuggling defense, and configurable header/body size caps.
    - `GbServer` & `GbDeviceClient` Sans-IO state machines for device registration, expiry & Keepalive heartbeat timeout sweeps, multi-channel Catalog registry, PTZ control, and `INVITE`/`ACK`/`BYE` media dialogs.
-2. **Authentication & Security (`auth.lin`)**:
+2. **Authentication & Security (`auth.lin`, `auth_digest.lin`, `auth_nonce.lin`, `auth_gb35114.lin`)**:
    - RFC 2617 / RFC 7616 HTTP Digest (`MD5`, `SHA-256`, and GB/T 28181-2022 `SM3` via `gm`) with constant-time digest comparison (`std.crypto.ConstantTimeEq`), nonce expiry, and strictly monotonic `nc` replay protection (`DigestNonceStore`).
    - GB 35114 SM2/SM3/SM4 hooks (`ParseGb35114DeviceCert`, `VerifyGb35114CertSignature`, `SignGb35114Challenge`, `VerifyGb35114Challenge`, `EncryptGb35114MediaKey`, `DecryptGb35114MediaKey`) powered by `gm` and `asn1`.
-3. **MANSCDP XML & 8-Byte PTZ Codec (`manscdp.lin`)**:
+3. **MANSCDP XML & 8-Byte PTZ Codec (`ptz.lin`, `manscdp*.lin`)**:
    - Strict XML builder & parser backed by `xml.XmlWriter` and `xml.ParseWith` (DTD/ENTITY XXE disabled) covering `Keepalive`, `Catalog`, `DeviceInfo`, `DeviceStatus`, `Alarm`, `RecordInfo`, and `DeviceControl`.
    - GB/T 28181 Appendix A 8-byte PTZ command encoder/decoder (`PtzCommand`) validating the `0xA5` sync byte, header check nibble, and byte-7 modulo-256 checksum.
-4. **GB/T 28181 SDP & MPEG-PS over RTP (`sdp.lin`, `rtp_ps.lin`)**:
+4. **GB/T 28181 SDP & MPEG-PS over RTP (`sdp.lin`, `rtp_ps.lin`, `ps_mux.lin`, `ps_demux.lin`)**:
    - GB/T 28181 SDP builder & parser extending `rtsp.ParseSdp`/`rtsp.FormatSdp` with 10-digit `y=` SSRC validation, `f=` media format description, UDP, and TCP passive/active modes.
    - RFC 4571 TCP framing (`EncodeRfc4571Frame`, `Rfc4571Framer`) and ISO/IEC 13818-1 MPEG-PS muxer/demuxer (`Pack Header 0xBA`, `System Header 0xBB`, `PSM 0xBC`, `PES 0xE0/0xC0`) extracting H.264, H.265, G.711A/U, and AAC access units with strict bounds checks.
-5. **`smart-socket` Transport Adapter (`transport.lin`, `HAS_NET`)**:
+5. **`smart-socket` Transport Adapter (`transport.lin`, `udp_batch.lin`, `HAS_NET`)**:
    - `SipTcpProtocol` (`Protocol[SipMessage]`), `RtpTcpProtocol` (`Protocol[RtpPsPacket]`), `GbSipTcpServer`, and `GbRtpTcpReceiver` on `smart-socket`, with pluggable `ServerTransportSecurity` (`Plain`, `Tls13` via `tls`, `Tlcp11` via `tlcp`).
 
 ## Installation
@@ -32,7 +32,7 @@ Add `gb28181` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/gb28181" = "^0.1.2"
+"lin-community/gb28181" = "^0.1.4"
 ```
 
 ## Quick Start
@@ -102,25 +102,25 @@ let frames = List[gb28181.ElementaryFrame].New()
 | File | Key Exports |
 | --- | --- |
 | `errors.lin` | `GbErrorKind`, `GbError` |
-| `sip.lin` | `SipLimits`, `SipMethod`, `SipUri`, `SipHeader`, `SipCSeq`, `SipRequest`, `SipResponse`, `SipMessage`, `TryParseSipFrame`, `ParseSipMessage`, `ParseSipRequest`, `ParseSipResponse`, `EncodeSipMessage` |
-| `auth.lin` | `DigestAlgorithm` (`Md5`/`Sha256`/`Sm3`), `DigestChallenge`, `DigestCredentials`, `DigestNonceStore`, `ComputeDigestResponse`, `ConstantTimeCompareDigest`, `AnswerDigestChallenge`, `ParseGb35114DeviceCert`, `VerifyGb35114CertSignature`, `SignGb35114Challenge`, `VerifyGb35114Challenge`, `EncryptGb35114MediaKey`, `DecryptGb35114MediaKey` |
-| `manscdp.lin` | `PtzCommand` (`Move`/`Stop`/`Preset`/`EncodeBytes`/`EncodeHex`/`DecodeBytes`/`DecodeHex`), `KeepaliveNotify`, `CatalogQuery`, `CatalogResponse`, `CatalogItem`, `DeviceInfo*`, `DeviceStatus*`, `AlarmNotify`, `RecordInfo*`, `DeviceControlPtz`, `Build*Xml`, `ParseManscdpXml` |
+| `sip.lin`, `sip_message.lin`, `sip_parse.lin` | `SipLimits`, `SipMethod`, `SipUri`, `SipHeader`, `SipCSeq`, `SipRequest`, `SipResponse`, `SipMessage`, `TryParseSipFrame`, `ParseSipMessage`, `ParseSipRequest`, `ParseSipResponse`, `EncodeSipMessage` |
+| `auth.lin`, `auth_digest.lin`, `auth_nonce.lin`, `auth_gb35114.lin` | `DigestAlgorithm` (`Md5`/`Sha256`/`Sm3`), `DigestChallenge`, `DigestCredentials`, `DigestNonceStore`, `ComputeDigestResponse`, `ConstantTimeCompareDigest`, `AnswerDigestChallenge`, `ParseGb35114DeviceCert`, `VerifyGb35114CertSignature`, `SignGb35114Challenge`, `VerifyGb35114Challenge`, `EncryptGb35114MediaKey`, `DecryptGb35114MediaKey` |
+| `ptz.lin`, `manscdp.lin`, `manscdp_encode.lin`, `manscdp_parse.lin`, `manscdp_parse_lists.lin` | `PtzCommand` (`Move`/`Stop`/`Preset`/`EncodeBytes`/`EncodeHex`/`DecodeBytes`/`DecodeHex`), `KeepaliveNotify`, `CatalogQuery`, `CatalogResponse`, `CatalogItem`, `DeviceInfo*`, `DeviceStatus*`, `AlarmNotify`, `RecordInfo*`, `DeviceControlPtz`, `Build*Xml`, `ParseManscdpXml` |
 | `sdp.lin` | `GbMediaTransport` (`Udp`/`TcpPassive`/`TcpActive`), `GbSessionType`, `GbSdp`, `ValidateGbSsrc10`, `BuildGbSdp`, `ParseGbSdp` |
-| `rtp_ps.lin` | `ElementaryCodec`, `ElementaryFrame`, `RtpPsPacket`, `DecodeRtpPsPacket`, `EncodeRtpPsPacket`, `EncodeRfc4571Frame`, `Rfc4571Framer`, `MuxElementaryToPs`, `PacketizePsToRtp`, `PsDemuxer` |
-| `state.lin` | `DeviceState`, `DeviceRecord`, `MediaDialogState`, `MediaDialog`, `GbServerConfig`, `GbServer`, `GbDeviceClient` |
-| `transport.lin` | (`HAS_NET`) `SipTcpProtocol`, `RtpTcpProtocol`, `ServerTransportSecurity`, `ClientTransportSecurity`, `WrapTlsCustomTransport`, `WrapTlcpCustomTransport`, `ConfigureServerSecurity`, `ConnectClientTransport`, `GbSipTcpServer`, `GbRtpTcpReceiver` |
+| `rtp_ps.lin`, `ps_mux.lin`, `ps_demux.lin` | `ElementaryCodec`, `ElementaryFrame`, `RtpPsPacket`, `DecodeRtpPsPacket`, `EncodeRtpPsPacket`, `EncodeRfc4571Frame`, `Rfc4571Framer`, `MuxElementaryToPs`, `PacketizePsToRtp`, `PsDemuxer` |
+| `state.lin`, `state_server.lin`, `state_server_ops.lin`, `state_client.lin` | `DeviceState`, `DeviceRecord`, `MediaDialogState`, `MediaDialog`, `GbServerConfig`, `GbServer`, `GbDeviceClient` |
+| `transport.lin`, `udp_batch.lin` | (`HAS_NET`) `SipTcpProtocol`, `RtpTcpProtocol`, `ServerTransportSecurity`, `ClientTransportSecurity`, `WrapTlsCustomTransport`, `WrapTlcpCustomTransport`, `ConfigureServerSecurity`, `ConnectClientTransport`, `GbSipTcpServer`, `GbRtpTcpReceiver`, UDP batch receiver |
 
 ## Benchmarks
 
-Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0-rc.1` (`lin bench --opt speed --samples 5 --time 200ms .`):
+Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0` (`lin bench --opt speed --time 100ms --samples 3 .`, `gb28181 0.1.4`):
 
-| Benchmark | `0.1.1` | `0.1.2` | Speedup | Throughput (`0.1.2`) | Allocs/op |
+| Benchmark | Median (`0.1.4`) | Mean (`0.1.4`) | Throughput (`0.1.4`) | B/op | Allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchSipRequestParse` | `6.0 us` | `2.6 us` | `2.31x` | `131.6 MB/s` | `39 -> 3` |
-| `BenchSm3DigestCompute` | `12.7 us` | `9.8 us` | `1.30x` | `-` | `19 -> 1` |
-| `BenchManscdpCatalogXmlParse` | `74.6 us` | `18.3 us` | `4.08x` | `35.6 MB/s` | `334 -> 16` |
-| `BenchPtzCommandCodec` | `28.4 ns` | `27.7 ns` | `1.03x` | `275.1 MB/s` | `0 -> 0` |
-| `BenchMpegPsRtpDemux4K` | `6.0 us` | `2.9 us` | `2.07x` | `1.34 GB/s` | `19 -> 9` |
+| `BenchSipRequestParse` | `2.7 us` | `2.7 us` | `126.7 MB/s` | `825 B` | `3` |
+| `BenchSm3DigestCompute` | `7.3 us` | `7.3 us` | `-` | `77 B` | `1` |
+| `BenchManscdpCatalogXmlParse` | `18.4 us` | `18.3 us` | `35.4 MB/s` | `13.2 KB` | `16` |
+| `BenchPtzCommandCodec` | `28.2 ns` | `28.1 ns` | `270.7 MB/s` | `0 B` | `0` |
+| `BenchMpegPsRtpDemux4K` | `2.7 us` | `2.7 us` | `1.44 GB/s` | `12.2 KB` | `8` |
 
 ## License
 

@@ -1,0 +1,170 @@
+//! Stateful server-side HTTP Digest nonce store with expiry and strictly monotonic `nc`
+//! anti-replay protection for GB/T 28181 authentication.
+
+import gm
+
+/// Internal tracking record for a server-issued Digest nonce.
+struct NonceEntry {
+	realm: String
+	algorithm: DigestAlgorithm
+	requireQop: Bool
+	issuedAtSec: I64
+	expiresAtSec: I64
+	lastNc: U64
+	usedOnceNoQop: Bool
+}
+
+/// Stateful server-side Digest nonce store with expiry and strictly monotonic `nc` replay protection.
+pub struct DigestNonceStore {
+	secret: String
+	ttlSec: I64
+	maxEntries: I64
+	counter: U64
+	entries: Map[String, NonceEntry]
+}
+
+def DigestNonceStore {
+	/// Creates a nonce store with server HMAC/SM3 seed `secret`, `ttlSec` validity, and `maxEntries` cap.
+	pub fun New(secret: String, ttlSec: I64, maxEntries: I64) -> DigestNonceStore {
+		let effTtl = if ttlSec > 0 { ttlSec } else { 300 }
+		let effMax = if maxEntries > 0 { maxEntries } else { 4096 }
+		DigestNonceStore{
+			secret: secret
+			ttlSec: effTtl
+			maxEntries: effMax
+			counter: 0u64
+			entries: Map[String, NonceEntry].New()
+		}
+	}
+
+	/// Evicts expired nonces at `nowSec`.
+	pub fun PurgeExpired(var self, nowSec: I64) -> I64 {
+		let expired = List[String].New()
+		for k, v in self.entries {
+			if nowSec > v.expiresAtSec {
+				expired.Push(k)
+			}
+		}
+		var i: I64 = 0
+		for i < expired.Len() {
+			_ = self.entries.Delete(expired[i])
+			i += 1
+		}
+		expired.Len()
+	}
+
+	/// Issues a fresh nonce and `DigestChallenge` bound to `realm`, `algorithm`, and `nowSec`.
+	pub fun IssueChallenge(
+		var self,
+		realm: String,
+		algorithm: DigestAlgorithm,
+		requireQop: Bool,
+		nowSec: I64,
+	) -> DigestChallenge ! GbError {
+		if self.entries.Len() >= self.maxEntries {
+			_ = self.PurgeExpired(nowSec)
+		}
+		if self.entries.Len() >= self.maxEntries {
+			return .Err(GbError.New(.LimitExceeded, "auth: active nonce store capacity reached"))
+		}
+		self.counter = self.counter + 1u64
+		let rawSeed = self.secret + ":" + realm + ":" + nowSec.ToString() + ":" + self.counter.ToString()
+		let fullHex = gm.Sm3HexString(rawSeed)
+		let nonce = fullHex.Slice(0, 32)
+		let entry = NonceEntry{
+			realm: realm
+			algorithm: algorithm
+			requireQop: requireQop
+			issuedAtSec: nowSec
+			expiresAtSec: nowSec + self.ttlSec
+			lastNc: 0u64
+			usedOnceNoQop: false
+		}
+		self.entries.Set(nonce, entry)
+		.Ok(DigestChallenge{
+			realm: realm
+			nonce: nonce
+			qop: if requireQop { "auth" } else { "" }
+			algorithm: algorithm
+			opaque: ""
+			stale: false
+		})
+	}
+
+	/// Verifies `cred` against issued nonce state, enforcing:
+	/// 1. Known nonce & realm/algorithm match
+	/// 2. Nonce expiry (`nowSec <= expiresAtSec`)
+	/// 3. Strictly monotonic `nc` replay protection (`nc > lastNc`)
+	/// 4. Constant-time Digest response verification
+	pub fun Verify(
+		var self,
+		cred: DigestCredentials,
+		method: SipMethod,
+		expectedPassword: String,
+		nowSec: I64,
+	) -> Unit ! GbError {
+		var entry = match self.entries.Get(cred.nonce) {
+			.Some(e) => e
+			.None => return .Err(GbError.New(.AuthFailed, "auth: unknown or evicted Digest nonce"))
+		}
+		if nowSec > entry.expiresAtSec {
+			_ = self.entries.Delete(cred.nonce)
+			return .Err(GbError.New(.NonceExpired, "auth: Digest nonce expired"))
+		}
+		if cred.realm != entry.realm {
+			return .Err(GbError.New(.AuthFailed, "auth: Digest realm mismatch"))
+		}
+		if cred.algorithm != entry.algorithm {
+			return .Err(GbError.New(.AuthFailed, "auth: Digest algorithm mismatch"))
+		}
+
+		var parsedNc: U64 = 0u64
+		if entry.requireQop || cred.qop.Len() > 0 {
+			if !EqIgnoreCase(cred.qop, "auth") {
+				return .Err(GbError.New(.AuthFailed, "auth: Digest qop=auth required"))
+			}
+			if cred.nc.Len() != 8 {
+				return .Err(GbError.New(.AuthFailed, "auth: Digest nc must be 8 hex digits"))
+			}
+			parsedNc = match ParseHexU64Strict(cred.nc) {
+				.Some(v) => v
+				.None => return .Err(GbError.New(.AuthFailed, "auth: invalid hex nc value"))
+			}
+			if parsedNc == 0u64 || parsedNc <= entry.lastNc {
+				return .Err(GbError.New(.ReplayDetected, "auth: Digest nc replay or non-monotonic counter"))
+			}
+		} else if entry.usedOnceNoQop {
+			return .Err(GbError.New(.ReplayDetected, "auth: non-qop Digest nonce replay detected"))
+		}
+
+		let expected = try ComputeDigestResponse(
+			cred.username,
+			cred.realm,
+			expectedPassword,
+			method.ToString(),
+			cred.uri,
+			cred.nonce,
+			cred.qop,
+			cred.nc,
+			cred.cnonce,
+			cred.algorithm,
+		)
+		if !ConstantTimeCompareDigest(cred.response, expected) {
+			return .Err(GbError.New(.AuthFailed, "auth: Digest response verification failed"))
+		}
+
+		// Commit anti-replay state only after cryptographic verification succeeds
+		if entry.requireQop || cred.qop.Len() > 0 {
+			entry.lastNc = parsedNc
+		} else {
+			entry.usedOnceNoQop = true
+		}
+		self.entries.Set(cred.nonce, entry)
+		.Ok(.())
+	}
+
+	/// Returns the number of active tracked nonces.
+	pub fun ActiveCount(self) -> I64 {
+		self.entries.Len()
+	}
+}

@@ -1,0 +1,147 @@
+//! GB 35114 SM2/SM3/SM4 certificate inspection, signature verification, bidirectional
+//! challenge-response, and SM4-GCM media-key protection hooks powered by `gm` and `asn1`.
+
+import asn1
+import gm
+
+/// Parsed GB 35114 SM2 device certificate metadata and extracted SM2 public key.
+pub struct Gb35114DeviceCert {
+	pub summary: asn1.X509Summary
+	pub sm2PublicKey: gm.Sm2PublicKey
+}
+
+/// Builds an SM2 SubjectPublicKeyInfo DER structure (`SEQUENCE { AlgorithmIdentifier(ecPublicKey, sm2), BIT STRING pubkey }`).
+pub fun BuildSm2SpkiDer(pubKey: gm.Sm2PublicKey) -> List[U8] ! GbError {
+	let algOid = match asn1.EncodeOidTlv(asn1.OID_EC_PUBLIC_KEY) {
+		.Ok(v) => v
+		.Err(e) => return .Err(GbError.New(.CryptoError, "gb35114: " + e.ToString()))
+	}
+	let curveOid = match asn1.EncodeOidTlv(asn1.OID_SM2) {
+		.Ok(v) => v
+		.Err(e) => return .Err(GbError.New(.CryptoError, "gb35114: " + e.ToString()))
+	}
+	let algBody = List[U8].WithCapacity(algOid.Len() + curveOid.Len())
+	algBody.AppendSlice(algOid.AsSlice())
+	algBody.AppendSlice(curveOid.AsSlice())
+	let algSeq = asn1.EncodeSequence(algBody.AsSlice())
+	let pkBytes = pubKey.ToBytes()
+	let pkBits = asn1.EncodeBitString(pkBytes.AsSlice(), 0u8)
+	let spkiBody = List[U8].WithCapacity(algSeq.Len() + pkBits.Len())
+	spkiBody.AppendSlice(algSeq.AsSlice())
+	spkiBody.AppendSlice(pkBits.AsSlice())
+	.Ok(asn1.EncodeSequence(spkiBody.AsSlice()))
+}
+
+/// Parses and validates a GB 35114 X.509 SM2 device certificate at `nowSec` using `asn1` and `gm`.
+pub fun ParseGb35114DeviceCert(
+	certDer: Slice[U8],
+	expectedDeviceId: String,
+	nowSec: I64,
+) -> Gb35114DeviceCert ! GbError {
+	let summary = match asn1.ParseX509Summary(certDer) {
+		.Ok(s) => s
+		.Err(e) => return .Err(GbError.New(.CryptoError, "gb35114: invalid X.509 DER: " + e.ToString()))
+	}
+	let isSm2Key = summary.publicKeyAlgOid == asn1.OID_SM2 ||
+		(summary.publicKeyAlgOid == asn1.OID_EC_PUBLIC_KEY && summary.publicKeyCurveOid == asn1.OID_SM2)
+	if !isSm2Key {
+		return .Err(GbError.New(.CryptoError, "gb35114: certificate public key is not SM2"))
+	}
+	if summary.signatureAlgOid != asn1.OID_SM2_WITH_SM3 {
+		return .Err(GbError.New(.CryptoError, "gb35114: certificate signature algorithm is not SM2-with-SM3"))
+	}
+	if nowSec > 0 && (nowSec < summary.notBeforeSec || nowSec > summary.notAfterSec) {
+		return .Err(GbError.New(.AuthFailed, "gb35114: device certificate expired or not yet valid"))
+	}
+	if expectedDeviceId.Len() > 0 && summary.subjectCn != expectedDeviceId {
+		return .Err(GbError.New(.AuthFailed, "gb35114: certificate CN does not match device ID"))
+	}
+	let pk = match gm.Sm2PublicKey.FromBytes(summary.publicKeyBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(GbError.New(.CryptoError, "gb35114: invalid SM2 public key: " + e.ToString()))
+	}
+	.Ok(Gb35114DeviceCert{ summary: summary; sm2PublicKey: pk })
+}
+
+/// Verifies a GB 35114 X.509 certificate's SM2-with-SM3 signature against `issuerPubKey`.
+pub fun VerifyGb35114CertSignature(cert: Gb35114DeviceCert, issuerPubKey: gm.Sm2PublicKey) -> Unit ! GbError {
+	let sig = match gm.Sm2Signature.FromDerBytes(cert.summary.signatureBytes) {
+		.Ok(s) => s
+		.Err(e) => return .Err(GbError.New(.CryptoError, "gb35114: invalid DER SM2 signature: " + e.ToString()))
+	}
+	if !gm.Sm2Verify(issuerPubKey, gm.Sm2DefaultUserId(), cert.summary.tbsDer, sig) {
+		return .Err(GbError.New(.AuthFailed, "gb35114: SM2 certificate signature verification failed"))
+	}
+	.Ok(.())
+}
+
+/// Builds the GB 35114 bidirectional authentication transcript: `SM3(random1 || random2 || deviceId || serverId)`.
+fun BuildGb35114Transcript(random1: String, random2: String, deviceId: String, serverId: String) -> List[U8] {
+	gm.Sm3SumString(random1 + "|" + random2 + "|" + deviceId + "|" + serverId)
+}
+
+/// Signs a GB 35114 bidirectional authentication challenge with SM2-with-SM3, returning DER signature bytes.
+pub fun SignGb35114Challenge(
+	privKey: gm.Sm2PrivateKey,
+	random1: String,
+	random2: String,
+	deviceId: String,
+	serverId: String,
+) -> List[U8] ! GbError {
+	let digest = BuildGb35114Transcript(random1, random2, deviceId, serverId)
+	let sig = match privKey.Sign(gm.Sm2DefaultUserId(), digest) {
+		.Ok(s) => s
+		.Err(e) => return .Err(GbError.New(.CryptoError, "gb35114: SM2 sign failed: " + e.ToString()))
+	}
+	.Ok(sig.ToDerBytes())
+}
+
+/// Verifies a GB 35114 bidirectional authentication DER signature using the peer's SM2 public key.
+pub fun VerifyGb35114Challenge(
+	pubKey: gm.Sm2PublicKey,
+	random1: String,
+	random2: String,
+	deviceId: String,
+	serverId: String,
+	sigDer: List[U8],
+) -> Unit ! GbError {
+	let sig = match gm.Sm2Signature.FromDerBytes(sigDer) {
+		.Ok(s) => s
+		.Err(e) => return .Err(GbError.New(.CryptoError, "gb35114: invalid challenge signature DER: " + e.ToString()))
+	}
+	let digest = BuildGb35114Transcript(random1, random2, deviceId, serverId)
+	if !gm.Sm2Verify(pubKey, gm.Sm2DefaultUserId(), digest, sig) {
+		return .Err(GbError.New(.AuthFailed, "gb35114: SM2 challenge verification failed"))
+	}
+	.Ok(.())
+}
+
+/// Encrypts a GB 35114 media VKEK/VEK key using SM4-GCM with AAD bound to `deviceId` and `ssrc10`.
+pub fun EncryptGb35114MediaKey(
+	kek16: List[U8],
+	nonce12: List[U8],
+	mediaKey: List[U8],
+	deviceId: String,
+	ssrc10: String,
+) -> List[U8] ! GbError {
+	let aad = gm.StringToBytes("gb35114:" + deviceId + ":" + ssrc10)
+	match gm.Sm4GcmSeal(kek16, nonce12, mediaKey, aad) {
+		.Ok(ct) => .Ok(ct)
+		.Err(e) => .Err(GbError.New(.CryptoError, "gb35114: SM4-GCM seal failed: " + e.ToString()))
+	}
+}
+
+/// Decrypts and authenticates a GB 35114 SM4-GCM media key envelope.
+pub fun DecryptGb35114MediaKey(
+	kek16: List[U8],
+	nonce12: List[U8],
+	ciphertextWithTag: List[U8],
+	deviceId: String,
+	ssrc10: String,
+) -> List[U8] ! GbError {
+	let aad = gm.StringToBytes("gb35114:" + deviceId + ":" + ssrc10)
+	match gm.Sm4GcmOpen(kek16, nonce12, ciphertextWithTag, aad) {
+		.Ok(pt) => .Ok(pt)
+		.Err(e) => .Err(GbError.New(.AuthFailed, "gb35114: SM4-GCM open failed: " + e.ToString()))
+	}
+}

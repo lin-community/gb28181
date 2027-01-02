@@ -1,0 +1,333 @@
+//! RFC 3261 / GB/T 28181 SIP request & response message structures and wire encoders.
+
+/// RFC 3261 / GB/T 28181 SIP request.
+pub struct SipRequest {
+	pub method: SipMethod
+	pub uri: String
+	pub version: String
+	pub headers: List[SipHeader]
+	pub body: String
+}
+
+/// RFC 3261 / GB/T 28181 SIP response.
+pub struct SipResponse {
+	pub version: String
+	pub statusCode: U16
+	pub reason: String
+	pub headers: List[SipHeader]
+	pub body: String
+}
+
+/// Discriminated union of a parsed SIP request or response.
+pub enum SipMessage {
+	Request(SipRequest)
+	Response(SipResponse)
+}
+
+/// Streaming framing decode result for `TryParseSipFrame`.
+pub enum SipFrameResult {
+	Incomplete
+	Complete(SipMessage, I64)
+}
+
+fun FindHeader(headers: List[SipHeader], name: String) -> ?String {
+	var i: I64 = 0
+	for i < headers.Len() {
+		if EqIgnoreCase(headers[i].name, name) {
+			return .Some(headers[i].value)
+		}
+		i += 1
+	}
+	.None
+}
+
+fun FindAllHeaders(headers: List[SipHeader], name: String) -> List[String] {
+	let out = List[String].New()
+	var i: I64 = 0
+	for i < headers.Len() {
+		if EqIgnoreCase(headers[i].name, name) {
+			out.Push(headers[i].value)
+		}
+		i += 1
+	}
+	out
+}
+
+fun UpsertHeader(headers: List[SipHeader], name: String, value: String) {
+	var i: I64 = 0
+	for i < headers.Len() {
+		if EqIgnoreCase(headers[i].name, name) {
+			headers.Set(i, SipHeader{ name: headers[i].name; value: value })
+			return
+		}
+		i += 1
+	}
+	headers.Push(SipHeader{ name: name; value: value })
+}
+
+def SipRequest {
+	/// Creates a new SIP request with empty headers and body.
+	pub fun New(method: SipMethod, uri: String) -> SipRequest {
+		SipRequest{
+			method: method
+			uri: uri
+			version: SIP_VERSION
+			headers: List[SipHeader].WithCapacity(10)
+			body: ""
+		}
+	}
+
+	/// Appends a header without replacing existing headers of the same name (e.g. multiple `Via`).
+	pub fun AddHeader(var self, name: String, value: String) {
+		self.headers.Push(SipHeader{ name: name; value: value })
+	}
+
+	/// Replaces the first matching header (case-insensitive) or appends a new header.
+	pub fun SetHeader(var self, name: String, value: String) {
+		UpsertHeader(self.headers, name, value)
+	}
+
+	/// Returns the first matching header value (case-insensitive), or `.None`.
+	pub fun Header(self, name: String) -> ?String {
+		FindHeader(self.headers, name)
+	}
+
+	/// Returns all matching header values (case-insensitive).
+	pub fun Headers(self, name: String) -> List[String] {
+		FindAllHeaders(self.headers, name)
+	}
+
+	/// Returns the `Call-ID` header value or `""`.
+	pub fun CallId(self) -> String {
+		match self.Header("Call-ID") {
+			.Some(v) => v
+			.None => ""
+		}
+	}
+
+	/// Returns the parsed `CSeq` header.
+	pub fun CSeq(self) -> SipCSeq ! GbError {
+		match self.Header("CSeq") {
+			.Some(v) => ParseCSeq(v)
+			.None => .Err(GbError.New(.InvalidSip, "sip: request missing CSeq header"))
+		}
+	}
+
+	/// Encodes this SIP request into CRLF-delimited wire bytes using default limits.
+	pub fun Encode(self) -> List[U8] ! GbError {
+		EncodeSipRequestWithLimits(self, SipLimits.Default())
+	}
+
+	/// Encodes this SIP request into a CRLF-delimited wire string using default limits.
+	pub fun EncodeString(self) -> String ! GbError {
+		let bs = try self.Encode()
+		.Ok(String.FromBytes(bs.AsSlice()))
+	}
+}
+
+def SipResponse {
+	/// Creates a new SIP response with status code and reason phrase.
+	pub fun New(statusCode: U16, reason: String) -> SipResponse {
+		SipResponse{
+			version: SIP_VERSION
+			statusCode: statusCode
+			reason: reason
+			headers: List[SipHeader].WithCapacity(10)
+			body: ""
+		}
+	}
+
+	/// Builds a response copying dialog routing headers (`Via`, `From`, `To`, `Call-ID`, `CSeq`) from `req`.
+	pub fun FromRequest(req: SipRequest, statusCode: U16, reason: String) -> SipResponse {
+		var resp = SipResponse.New(statusCode, reason)
+		let vias = req.Headers("Via")
+		var vi: I64 = 0
+		for vi < vias.Len() {
+			resp.AddHeader("Via", vias[vi])
+			vi += 1
+		}
+		match req.Header("From") {
+			.Some(v) => resp.AddHeader("From", v)
+			.None => {}
+		}
+		match req.Header("To") {
+			.Some(v) => resp.AddHeader("To", v)
+			.None => {}
+		}
+		match req.Header("Call-ID") {
+			.Some(v) => resp.AddHeader("Call-ID", v)
+			.None => {}
+		}
+		match req.Header("CSeq") {
+			.Some(v) => resp.AddHeader("CSeq", v)
+			.None => {}
+		}
+		resp
+	}
+
+	/// Appends a header without replacing existing headers of the same name.
+	pub fun AddHeader(var self, name: String, value: String) {
+		self.headers.Push(SipHeader{ name: name; value: value })
+	}
+
+	/// Replaces the first matching header (case-insensitive) or appends a new header.
+	pub fun SetHeader(var self, name: String, value: String) {
+		UpsertHeader(self.headers, name, value)
+	}
+
+	/// Returns the first matching header value (case-insensitive), or `.None`.
+	pub fun Header(self, name: String) -> ?String {
+		FindHeader(self.headers, name)
+	}
+
+	/// Returns all matching header values (case-insensitive).
+	pub fun Headers(self, name: String) -> List[String] {
+		FindAllHeaders(self.headers, name)
+	}
+
+	/// Returns the `Call-ID` header value or `""`.
+	pub fun CallId(self) -> String {
+		match self.Header("Call-ID") {
+			.Some(v) => v
+			.None => ""
+		}
+	}
+
+	/// Returns the parsed `CSeq` header.
+	pub fun CSeq(self) -> SipCSeq ! GbError {
+		match self.Header("CSeq") {
+			.Some(v) => ParseCSeq(v)
+			.None => .Err(GbError.New(.InvalidSip, "sip: response missing CSeq header"))
+		}
+	}
+
+	/// Encodes this SIP response into CRLF-delimited wire bytes using default limits.
+	pub fun Encode(self) -> List[U8] ! GbError {
+		EncodeSipResponseWithLimits(self, SipLimits.Default())
+	}
+
+	/// Encodes this SIP response into a CRLF-delimited wire string using default limits.
+	pub fun EncodeString(self) -> String ! GbError {
+		let bs = try self.Encode()
+		.Ok(String.FromBytes(bs.AsSlice()))
+	}
+}
+
+/// Encodes any `SipMessage` (request or response) using default limits.
+pub fun EncodeSipMessage(msg: SipMessage) -> List[U8] ! GbError {
+	match msg {
+		.Request(r) => r.Encode()
+		.Response(r) => r.Encode()
+	}
+}
+
+fun ValidateHeaderName(name: String) -> Unit ! GbError {
+	let raw = name.Bytes()
+	if raw.Len() == 0 {
+		return .Err(GbError.New(.InvalidSip, "sip: empty header name"))
+	}
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw[i]
+		// RFC 3261 token characters: visible ASCII excluding separators/whitespace/CRLF
+		if b <= 0x20u8 || b >= 0x7Fu8 || b == b':' {
+			return .Err(GbError.New(.HeaderInjection, "sip: invalid character in header name"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun EncodeHeadersAndBody(out: List[U8], headers: List[SipHeader], body: String, limits: SipLimits) -> Unit ! GbError {
+	try limits.Validate()
+	if headers.Len() > limits.maxHeaders {
+		return .Err(GbError.New(.LimitExceeded, "sip: header count exceeds maxHeaders"))
+	}
+	let bodyBytes = body.Bytes()
+	if bodyBytes.Len() > limits.maxBodyBytes {
+		return .Err(GbError.New(.LimitExceeded, "sip: body exceeds maxBodyBytes"))
+	}
+	var i: I64 = 0
+	for i < headers.Len() {
+		let h = headers[i]
+		if EqIgnoreCase(h.name, "Content-Length") || EqIgnoreCase(h.name, "l") {
+			i += 1
+			continue
+		}
+		try ValidateHeaderName(h.name)
+		if HasCrlfOrNul(h.value) {
+			return .Err(GbError.New(.HeaderInjection, "sip: CRLF or NUL injection in header value"))
+		}
+		AppendStringBytes(out, h.name)
+		AppendStringBytes(out, ": ")
+		AppendStringBytes(out, h.value)
+		AppendStringBytes(out, "\r\n")
+		i += 1
+	}
+	AppendStringBytes(out, "Content-Length: ")
+	AppendStringBytes(out, bodyBytes.Len().ToString())
+	AppendStringBytes(out, "\r\n\r\n")
+	if out.Len() > limits.maxHeaderBytes {
+		return .Err(GbError.New(.LimitExceeded, "sip: encoded headers exceed maxHeaderBytes"))
+	}
+	if bodyBytes.Len() > 0 {
+		out.AppendSlice(bodyBytes)
+	}
+	if out.Len() > limits.maxMessageBytes {
+		return .Err(GbError.New(.LimitExceeded, "sip: encoded message exceeds maxMessageBytes"))
+	}
+	.Ok(.())
+}
+
+/// Encodes a `SipRequest` into CRLF-delimited wire bytes enforcing `limits`.
+pub fun EncodeSipRequestWithLimits(req: SipRequest, limits: SipLimits) -> List[U8] ! GbError {
+	try limits.Validate()
+	if req.uri.Len() == 0 || HasCrlfOrNul(req.uri) {
+		return .Err(GbError.New(.HeaderInjection, "sip: invalid or malformed request URI"))
+	}
+	let ver = if req.version.Len() > 0 {
+		req.version
+	} else {
+		SIP_VERSION
+	}
+	if ver != SIP_VERSION {
+		return .Err(GbError.New(.InvalidSip, "sip: only SIP/2.0 is supported"))
+	}
+	let out = List[U8].WithCapacity(512 + req.body.Len())
+	AppendStringBytes(out, req.method.ToString())
+	AppendStringBytes(out, " ")
+	AppendStringBytes(out, req.uri)
+	AppendStringBytes(out, " ")
+	AppendStringBytes(out, ver)
+	AppendStringBytes(out, "\r\n")
+	try EncodeHeadersAndBody(out, req.headers, req.body, limits)
+	.Ok(out)
+}
+
+/// Encodes a `SipResponse` into CRLF-delimited wire bytes enforcing `limits`.
+pub fun EncodeSipResponseWithLimits(resp: SipResponse, limits: SipLimits) -> List[U8] ! GbError {
+	try limits.Validate()
+	if resp.statusCode < 100u16 || resp.statusCode > 699u16 {
+		return .Err(GbError.New(.InvalidSip, "sip: status code must be in 100..699"))
+	}
+	if HasCrlfOrNul(resp.reason) {
+		return .Err(GbError.New(.HeaderInjection, "sip: CRLF or NUL injection in reason phrase"))
+	}
+	let ver = if resp.version.Len() > 0 {
+		resp.version
+	} else {
+		SIP_VERSION
+	}
+	if ver != SIP_VERSION {
+		return .Err(GbError.New(.InvalidSip, "sip: only SIP/2.0 is supported"))
+	}
+	let out = List[U8].WithCapacity(512 + resp.body.Len())
+	AppendStringBytes(out, ver)
+	AppendStringBytes(out, " ")
+	AppendStringBytes(out, resp.statusCode.ToString())
+	AppendStringBytes(out, " ")
+	AppendStringBytes(out, resp.reason)
+	AppendStringBytes(out, "\r\n")
+	try EncodeHeadersAndBody(out, resp.headers, resp.body, limits)
+	.Ok(out)
+}

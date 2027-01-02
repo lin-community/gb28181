@@ -1,0 +1,193 @@
+//! MANSCDP XML `DeviceList` (`CatalogItem`) and `RecordList` (`RecordItem`) element parsers.
+
+import xml
+
+@Inline
+fun ParseCatalogItem(doc: xml.XmlDoc, nodes: List[xml.XmlNode], nodeCount: I64, itemIdx: I32) -> CatalogItem ! GbError {
+	var chId = ""
+	var chName = ""
+	var chMfg = ""
+	var chModel = ""
+	var chOwner = ""
+	var chCivil = ""
+	var chAddr = ""
+	var chParental = ""
+	var chParentId = ""
+	var chSafety = ""
+	var chRegWay = ""
+	var chSecrecy = ""
+	var chStatus = ""
+	var chLon = ""
+	var chLat = ""
+	var fc = nodes[itemIdx as I64].firstChild
+	var fGuard: I64 = 0
+	for fc >= 0 && fc as I64 < nodeCount && fGuard < nodeCount {
+		let fnNode = nodes[fc as I64]
+		if fnNode.kind == .Element {
+			let ftag = fnNode.name
+			if ftag == "DeviceID" && chId.Len() == 0 {
+				chId = FastNodeText(doc, fc)
+			} else if ftag == "Name" && chName.Len() == 0 {
+				chName = FastNodeText(doc, fc)
+			} else if ftag == "Manufacturer" && chMfg.Len() == 0 {
+				chMfg = FastNodeText(doc, fc)
+			} else if ftag == "Model" && chModel.Len() == 0 {
+				chModel = FastNodeText(doc, fc)
+			} else if ftag == "Owner" && chOwner.Len() == 0 {
+				chOwner = FastNodeText(doc, fc)
+			} else if ftag == "CivilCode" && chCivil.Len() == 0 {
+				chCivil = FastNodeText(doc, fc)
+			} else if ftag == "Address" && chAddr.Len() == 0 {
+				chAddr = FastNodeText(doc, fc)
+			} else if ftag == "Parental" && chParental.Len() == 0 {
+				chParental = FastNodeText(doc, fc)
+			} else if ftag == "ParentID" && chParentId.Len() == 0 {
+				chParentId = FastNodeText(doc, fc)
+			} else if ftag == "SafetyWay" && chSafety.Len() == 0 {
+				chSafety = FastNodeText(doc, fc)
+			} else if ftag == "RegisterWay" && chRegWay.Len() == 0 {
+				chRegWay = FastNodeText(doc, fc)
+			} else if ftag == "Secrecy" && chSecrecy.Len() == 0 {
+				chSecrecy = FastNodeText(doc, fc)
+			} else if ftag == "Status" && chStatus.Len() == 0 {
+				chStatus = FastNodeText(doc, fc)
+			} else if ftag == "Longitude" && chLon.Len() == 0 {
+				chLon = FastNodeText(doc, fc)
+			} else if ftag == "Latitude" && chLat.Len() == 0 {
+				chLat = FastNodeText(doc, fc)
+			}
+		}
+		fc = fnNode.nextSibling
+		fGuard += 1
+	}
+	if chId.Len() == 0 {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <DeviceID>"))
+	}
+	.Ok(CatalogItem{
+		deviceId: chId
+		name: chName
+		manufacturer: chMfg
+		model: chModel
+		owner: chOwner
+		civilCode: chCivil
+		address: chAddr
+		parental: chParental
+		parentId: chParentId
+		safetyWay: chSafety
+		registerWay: chRegWay
+		secrecy: chSecrecy
+		status: chStatus
+		longitude: chLon
+		latitude: chLat
+	})
+}
+
+fun ParseCatalogItems(
+	doc: xml.XmlDoc,
+	nodes: List[xml.XmlNode],
+	nodeCount: I64,
+	deviceListIdx: I32,
+	sumNum: I64,
+) -> List[CatalogItem] ! GbError {
+	let initCap = if sumNum > 0 && sumNum <= 256 {
+		sumNum
+	} else {
+		4
+	}
+	let items = List[CatalogItem].WithCapacity(initCap)
+	if deviceListIdx < 0 {
+		return .Ok(items)
+	}
+	var itCur = nodes[deviceListIdx as I64].firstChild
+	var itGuard: I64 = 0
+	for itCur >= 0 && itCur as I64 < nodeCount && itGuard < nodeCount {
+		let itNode = nodes[itCur as I64]
+		if itNode.kind == .Element && itNode.name == "Item" {
+			items.Push(try ParseCatalogItem(doc, nodes, nodeCount, itCur))
+		}
+		itCur = itNode.nextSibling
+		itGuard += 1
+	}
+	.Ok(items)
+}
+
+@Inline
+fun ParseRecordItem(doc: xml.XmlDoc, nodes: List[xml.XmlNode], nodeCount: I64, itemIdx: I32) -> RecordItem ! GbError {
+	var rDevId = ""
+	var rName = ""
+	var rPath = ""
+	var rAddr = ""
+	var rStart = ""
+	var rEnd = ""
+	var rSecrecy = ""
+	var rType = ""
+	var fc = nodes[itemIdx as I64].firstChild
+	var fGuard: I64 = 0
+	for fc >= 0 && fc as I64 < nodeCount && fGuard < nodeCount {
+		let fnNode = nodes[fc as I64]
+		if fnNode.kind == .Element {
+			let ftag = fnNode.name
+			if ftag == "DeviceID" && rDevId.Len() == 0 {
+				rDevId = FastNodeText(doc, fc)
+			} else if ftag == "Name" && rName.Len() == 0 {
+				rName = FastNodeText(doc, fc)
+			} else if ftag == "FilePath" && rPath.Len() == 0 {
+				rPath = FastNodeText(doc, fc)
+			} else if ftag == "Address" && rAddr.Len() == 0 {
+				rAddr = FastNodeText(doc, fc)
+			} else if ftag == "StartTime" && rStart.Len() == 0 {
+				rStart = FastNodeText(doc, fc)
+			} else if ftag == "EndTime" && rEnd.Len() == 0 {
+				rEnd = FastNodeText(doc, fc)
+			} else if ftag == "Secrecy" && rSecrecy.Len() == 0 {
+				rSecrecy = FastNodeText(doc, fc)
+			} else if ftag == "Type" && rType.Len() == 0 {
+				rType = FastNodeText(doc, fc)
+			}
+		}
+		fc = fnNode.nextSibling
+		fGuard += 1
+	}
+	if rDevId.Len() == 0 {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <DeviceID>"))
+	}
+	.Ok(RecordItem{
+		deviceId: rDevId
+		name: rName
+		filePath: rPath
+		address: rAddr
+		startTime: rStart
+		endTime: rEnd
+		secrecy: rSecrecy
+		recordType: rType
+	})
+}
+
+fun ParseRecordItems(
+	doc: xml.XmlDoc,
+	nodes: List[xml.XmlNode],
+	nodeCount: I64,
+	recordListIdx: I32,
+	sumNum: I64,
+) -> List[RecordItem] ! GbError {
+	let initCap = if sumNum > 0 && sumNum <= 256 {
+		sumNum
+	} else {
+		4
+	}
+	let items = List[RecordItem].WithCapacity(initCap)
+	if recordListIdx < 0 {
+		return .Ok(items)
+	}
+	var itCur = nodes[recordListIdx as I64].firstChild
+	var itGuard: I64 = 0
+	for itCur >= 0 && itCur as I64 < nodeCount && itGuard < nodeCount {
+		let itNode = nodes[itCur as I64]
+		if itNode.kind == .Element && itNode.name == "Item" {
+			items.Push(try ParseRecordItem(doc, nodes, nodeCount, itCur))
+		}
+		itCur = itNode.nextSibling
+		itGuard += 1
+	}
+	.Ok(items)
+}

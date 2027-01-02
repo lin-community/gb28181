@@ -1,0 +1,281 @@
+//! Strict MANSCDP XML parser delegating to `xml.ParseWith` (DTD/ENTITY XXE disabled).
+
+import bytes
+import xml
+
+/// Zero-allocation fast path extracting trimmed text content of a simple element node in `doc`.
+@Inline
+fun FastNodeText(doc: xml.XmlDoc, idx: I32) -> String {
+	let nodes = doc.nodes
+	let n = nodes.Len()
+	let i64Idx = idx as I64
+	if i64Idx < 0 || i64Idx >= n {
+		return ""
+	}
+	let fc = nodes[i64Idx].firstChild
+	if fc < 0 {
+		return ""
+	}
+	let fc64 = fc as I64
+	if fc64 < n {
+		let child = nodes[fc64]
+		if child.nextSibling < 0 {
+			match child.kind {
+				.Text => return TrimAscii(child.value)
+				.Cdata => return TrimAscii(child.value)
+				_ => {}
+			}
+		}
+	}
+	TrimAscii(doc.TextContent(idx))
+}
+
+fun ParseSnText(s: String) -> U32 ! GbError {
+	if s.Len() == 0 {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <SN>"))
+	}
+	match ParseU64Strict(s) {
+		.Some(v) => if v <= 4294967295u64 {
+			.Ok(v as U32)
+		} else {
+			.Err(GbError.New(.InvalidXml, "manscdp: SN exceeds U32"))
+		}
+		.None => .Err(GbError.New(.InvalidXml, "manscdp: invalid SN integer"))
+	}
+}
+
+/// Parses and validates a GB/T 28181 MANSCDP XML document using `xml.ParseWith`.
+///
+/// Rejects XXE (`<!DOCTYPE`/`<!ENTITY`), malformed XML, missing required fields, and invalid PTZ checksums.
+pub fun ParseManscdpXml(input: String) -> ManscdpMessage ! GbError {
+	let doc = match xml.ParseWith(input, ManscdpXmlLimits()) {
+		.Ok(d) => d
+		.Err(e) => return .Err(MapXmlErr(e))
+	}
+	let rootIdx = doc.RootIndex()
+	let nodes = doc.nodes
+	let nodeCount = nodes.Len()
+	if rootIdx < 0 || rootIdx as I64 >= nodeCount {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing root element"))
+	}
+	let rootNode = nodes[rootIdx as I64]
+	let rootName = rootNode.name
+
+	// Single-pass scan over direct root element children (avoids repeated FindChild/TextContent allocations)
+	var cmdType = ""
+	var snText = ""
+	var deviceId = ""
+	var status = ""
+	var sumStr = ""
+	var deviceListIdx: I32 = -1
+	var recordListIdx: I32 = -1
+	var deviceName = ""
+	var resultText = ""
+	var manufacturer = ""
+	var model = ""
+	var firmware = ""
+	var channelStr = ""
+	var online = ""
+	var encode = ""
+	var record = ""
+	var deviceTime = ""
+	var alarmPriority = ""
+	var alarmMethod = ""
+	var alarmTime = ""
+	var alarmDescription = ""
+	var longitude = ""
+	var latitude = ""
+	var startTime = ""
+	var endTime = ""
+	var recordType = ""
+	var nameText = ""
+	var ptzHex = ""
+
+	var cur = rootNode.firstChild
+	var guard: I64 = 0
+	for cur >= 0 && cur as I64 < nodeCount && guard < nodeCount {
+		let cn = nodes[cur as I64]
+		if cn.kind == .Element {
+			let tag = cn.name
+			if tag == "CmdType" && cmdType.Len() == 0 {
+				cmdType = FastNodeText(doc, cur)
+			} else if tag == "SN" && snText.Len() == 0 {
+				snText = FastNodeText(doc, cur)
+			} else if tag == "DeviceID" && deviceId.Len() == 0 {
+				deviceId = FastNodeText(doc, cur)
+			} else if tag == "DeviceList" && deviceListIdx < 0 {
+				deviceListIdx = cur
+			} else if tag == "SumNum" && sumStr.Len() == 0 {
+				sumStr = FastNodeText(doc, cur)
+			} else if tag == "Status" && status.Len() == 0 {
+				status = FastNodeText(doc, cur)
+			} else if tag == "PTZCmd" && ptzHex.Len() == 0 {
+				ptzHex = FastNodeText(doc, cur)
+			} else if tag == "RecordList" && recordListIdx < 0 {
+				recordListIdx = cur
+			} else if tag == "Result" && resultText.Len() == 0 {
+				resultText = FastNodeText(doc, cur)
+			} else if tag == "DeviceName" && deviceName.Len() == 0 {
+				deviceName = FastNodeText(doc, cur)
+			} else if tag == "Manufacturer" && manufacturer.Len() == 0 {
+				manufacturer = FastNodeText(doc, cur)
+			} else if tag == "Model" && model.Len() == 0 {
+				model = FastNodeText(doc, cur)
+			} else if tag == "Firmware" && firmware.Len() == 0 {
+				firmware = FastNodeText(doc, cur)
+			} else if tag == "Channel" && channelStr.Len() == 0 {
+				channelStr = FastNodeText(doc, cur)
+			} else if tag == "Online" && online.Len() == 0 {
+				online = FastNodeText(doc, cur)
+			} else if tag == "Encode" && encode.Len() == 0 {
+				encode = FastNodeText(doc, cur)
+			} else if tag == "Record" && record.Len() == 0 {
+				record = FastNodeText(doc, cur)
+			} else if tag == "DeviceTime" && deviceTime.Len() == 0 {
+				deviceTime = FastNodeText(doc, cur)
+			} else if tag == "AlarmPriority" && alarmPriority.Len() == 0 {
+				alarmPriority = FastNodeText(doc, cur)
+			} else if tag == "AlarmMethod" && alarmMethod.Len() == 0 {
+				alarmMethod = FastNodeText(doc, cur)
+			} else if tag == "AlarmTime" && alarmTime.Len() == 0 {
+				alarmTime = FastNodeText(doc, cur)
+			} else if tag == "AlarmDescription" && alarmDescription.Len() == 0 {
+				alarmDescription = FastNodeText(doc, cur)
+			} else if tag == "Longitude" && longitude.Len() == 0 {
+				longitude = FastNodeText(doc, cur)
+			} else if tag == "Latitude" && latitude.Len() == 0 {
+				latitude = FastNodeText(doc, cur)
+			} else if tag == "StartTime" && startTime.Len() == 0 {
+				startTime = FastNodeText(doc, cur)
+			} else if tag == "EndTime" && endTime.Len() == 0 {
+				endTime = FastNodeText(doc, cur)
+			} else if tag == "Type" && recordType.Len() == 0 {
+				recordType = FastNodeText(doc, cur)
+			} else if tag == "Name" && nameText.Len() == 0 {
+				nameText = FastNodeText(doc, cur)
+			}
+		}
+		cur = cn.nextSibling
+		guard += 1
+	}
+
+	if cmdType.Len() == 0 {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <CmdType>"))
+	}
+	let sn = try ParseSnText(snText)
+	if deviceId.Len() == 0 {
+		return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <DeviceID>"))
+	}
+
+	if rootName == "Notify" && cmdType == "Keepalive" {
+		return .Ok(.Keepalive(KeepaliveNotify{
+			sn: sn
+			deviceId: deviceId
+			status: if status.Len() > 0 { status } else { "OK" }
+		}))
+	}
+	if rootName == "Query" && cmdType == "Catalog" {
+		return .Ok(.CatalogQuery(CatalogQuery{ sn: sn; deviceId: deviceId }))
+	}
+	if rootName == "Response" && cmdType == "Catalog" {
+		let sumNum = match ParseI64Strict(sumStr) {
+			.Some(v) => v
+			.None => 0
+		}
+		let items = try ParseCatalogItems(doc, nodes, nodeCount, deviceListIdx, sumNum)
+		return .Ok(.CatalogResponse(CatalogResponse{
+			sn: sn
+			deviceId: deviceId
+			sumNum: sumNum
+			items: items
+		}))
+	}
+	if rootName == "Query" && cmdType == "DeviceInfo" {
+		return .Ok(.DeviceInfoQuery(DeviceInfoQuery{ sn: sn; deviceId: deviceId }))
+	}
+	if rootName == "Response" && cmdType == "DeviceInfo" {
+		let chNum = match ParseI64Strict(channelStr) {
+			.Some(v) => v
+			.None => 0
+		}
+		return .Ok(.DeviceInfoResponse(DeviceInfoResponse{
+			sn: sn
+			deviceId: deviceId
+			deviceName: deviceName
+			result: resultText
+			manufacturer: manufacturer
+			model: model
+			firmware: firmware
+			channel: chNum
+		}))
+	}
+	if rootName == "Query" && cmdType == "DeviceStatus" {
+		return .Ok(.DeviceStatusQuery(DeviceStatusQuery{ sn: sn; deviceId: deviceId }))
+	}
+	if rootName == "Response" && cmdType == "DeviceStatus" {
+		return .Ok(.DeviceStatusResponse(DeviceStatusResponse{
+			sn: sn
+			deviceId: deviceId
+			result: resultText
+			online: online
+			status: status
+			encode: encode
+			record: record
+			deviceTime: deviceTime
+		}))
+	}
+	if rootName == "Notify" && cmdType == "Alarm" {
+		return .Ok(.Alarm(AlarmNotify{
+			sn: sn
+			deviceId: deviceId
+			alarmPriority: alarmPriority
+			alarmMethod: alarmMethod
+			alarmTime: alarmTime
+			alarmDescription: alarmDescription
+			longitude: longitude
+			latitude: latitude
+		}))
+	}
+	if rootName == "Query" && cmdType == "RecordInfo" {
+		if startTime.Len() == 0 {
+			return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <StartTime>"))
+		}
+		if endTime.Len() == 0 {
+			return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <EndTime>"))
+		}
+		return .Ok(.RecordInfoQuery(RecordInfoQuery{
+			sn: sn
+			deviceId: deviceId
+			startTime: startTime
+			endTime: endTime
+			recordType: recordType
+		}))
+	}
+	if rootName == "Response" && cmdType == "RecordInfo" {
+		let sumNum = match ParseI64Strict(sumStr) {
+			.Some(v) => v
+			.None => 0
+		}
+		let items = try ParseRecordItems(doc, nodes, nodeCount, recordListIdx, sumNum)
+		return .Ok(.RecordInfoResponse(RecordInfoResponse{
+			sn: sn
+			deviceId: deviceId
+			name: nameText
+			sumNum: sumNum
+			items: items
+		}))
+	}
+	if rootName == "Control" && cmdType == "DeviceControl" {
+		if ptzHex.Len() == 0 {
+			return .Err(GbError.New(.InvalidXml, "manscdp: missing required element <PTZCmd>"))
+		}
+		let ptz = try PtzCommand.DecodeHex(ptzHex)
+		return .Ok(.DeviceControlPtz(DeviceControlPtz{
+			sn: sn
+			deviceId: deviceId
+			ptz: ptz
+			ptzHex: bytes.AsciiUpper(ptzHex)
+		}))
+	}
+	.Err(GbError.New(.InvalidXml, "manscdp: unsupported message <" + rootName + "> CmdType=" + cmdType))
+}

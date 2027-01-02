@@ -1,0 +1,175 @@
+//! Outbound GB/T 28181 platform server signaling builders: Catalog query, PTZ DeviceControl,
+//! and `INVITE` / `ACK` / `BYE` media dialog orchestration.
+
+def GbServer {
+	fun NextSeq(var self) -> U32 {
+		self.seqCounter = self.seqCounter + 1u32
+		self.seqCounter
+	}
+
+	/// Builds an outbound `MESSAGE` Catalog query SIP request targeting a registered `deviceId`.
+	pub fun BuildCatalogQueryRequest(var self, deviceId: String, sn: U32) -> SipRequest ! GbError {
+		let dev = match self.devices.Get(deviceId) {
+			.Some(d) => d
+			.None => return .Err(GbError.New(.NotFound, "gbserver: device not registered: " + deviceId))
+		}
+		let body = try BuildCatalogQueryXml(CatalogQuery{ sn: sn; deviceId: deviceId })
+		let seq = self.NextSeq()
+		let uri = "sip:" + deviceId + "@" + dev.remoteAddr
+		var req = SipRequest.New(.Message, uri)
+		req.AddHeader("Via", "SIP/2.0/TCP " + self.config.host + ":" + self.config.port.ToString() +
+			";rport;branch=z9hG4bK-cat-" + seq.ToString())
+		req.AddHeader("From", "<sip:" + self.config.serverId + "@" + self.config.domain + ">;tag=srv-" + seq.ToString())
+		req.AddHeader("To", "<sip:" + deviceId + "@" + self.config.domain + ">")
+		req.AddHeader("Call-ID", "cat-" + deviceId + "-" + seq.ToString() + "@" + self.config.host)
+		req.AddHeader("CSeq", seq.ToString() + " MESSAGE")
+		req.AddHeader("Max-Forwards", "70")
+		req.AddHeader("Content-Type", CONTENT_TYPE_MANSCDP_XML)
+		req.body = body
+		.Ok(req)
+	}
+
+	/// Builds an outbound `MESSAGE` PTZ `DeviceControl` SIP request targeting `channelId` on `deviceId`.
+	pub fun BuildPtzControlRequest(
+		var self,
+		deviceId: String,
+		channelId: String,
+		sn: U32,
+		ptz: PtzCommand,
+	) -> SipRequest ! GbError {
+		let dev = match self.devices.Get(deviceId) {
+			.Some(d) => d
+			.None => return .Err(GbError.New(.NotFound, "gbserver: device not registered: " + deviceId))
+		}
+		let body = try BuildDeviceControlPtzXml(sn, channelId, ptz)
+		let seq = self.NextSeq()
+		let uri = "sip:" + channelId + "@" + dev.remoteAddr
+		var req = SipRequest.New(.Message, uri)
+		req.AddHeader("Via", "SIP/2.0/TCP " + self.config.host + ":" + self.config.port.ToString() +
+			";rport;branch=z9hG4bK-ptz-" + seq.ToString())
+		req.AddHeader("From", "<sip:" + self.config.serverId + "@" + self.config.domain + ">;tag=srv-" + seq.ToString())
+		req.AddHeader("To", "<sip:" + channelId + "@" + self.config.domain + ">")
+		req.AddHeader("Call-ID", "ptz-" + channelId + "-" + seq.ToString() + "@" + self.config.host)
+		req.AddHeader("CSeq", seq.ToString() + " MESSAGE")
+		req.AddHeader("Max-Forwards", "70")
+		req.AddHeader("Content-Type", CONTENT_TYPE_MANSCDP_XML)
+		req.body = body
+		.Ok(req)
+	}
+
+	/// Builds an outbound `INVITE` SIP request with GB/T 28181 SDP and registers a `.Inviting` `MediaDialog`.
+	pub fun BuildInviteRequest(var self, deviceId: String, channelId: String, sdpCfg: GbSdp) -> SipRequest ! GbError {
+		let dev = match self.devices.Get(deviceId) {
+			.Some(d) => d
+			.None => return .Err(GbError.New(.NotFound, "gbserver: device not registered: " + deviceId))
+		}
+		let sdpBody = try BuildGbSdp(sdpCfg)
+		let seq = self.NextSeq()
+		let callId = "inv-" + channelId + "-" + seq.ToString() + "@" + self.config.host
+		let fromTag = "srv-inv-" + seq.ToString()
+		let uri = "sip:" + channelId + "@" + dev.remoteAddr
+		var req = SipRequest.New(.Invite, uri)
+		req.AddHeader("Via", "SIP/2.0/TCP " + self.config.host + ":" + self.config.port.ToString() +
+			";rport;branch=z9hG4bK-inv-" + seq.ToString())
+		req.AddHeader("From", "<sip:" + self.config.serverId + "@" + self.config.domain + ">;tag=" + fromTag)
+		req.AddHeader("To", "<sip:" + channelId + "@" + self.config.domain + ">")
+		req.AddHeader("Call-ID", callId)
+		req.AddHeader("CSeq", seq.ToString() + " INVITE")
+		req.AddHeader(
+			"Contact",
+			"<sip:" + self.config.serverId + "@" + self.config.host + ":" + self.config.port.ToString() + ">",
+		)
+		req.AddHeader("Subject", channelId + ":" + sdpCfg.ssrc10 + "," + self.config.serverId + ":0")
+		req.AddHeader("Max-Forwards", "70")
+		req.AddHeader("Content-Type", CONTENT_TYPE_SDP)
+		req.body = sdpBody
+
+		self.dialogs.Set(callId, MediaDialog{
+			callId: callId
+			deviceId: deviceId
+			channelId: channelId
+			ssrc10: sdpCfg.ssrc10
+			fromTag: fromTag
+			toTag: ""
+			cseq: seq
+			state: .Inviting
+			offerSdp: sdpCfg
+			answerSdp: .None
+		})
+		.Ok(req)
+	}
+
+	/// Processes a `200 OK` SDP answer for an active `INVITE` dialog, marks it `.Established`, and returns the `ACK` request.
+	pub fun HandleInviteOk(var self, resp: SipResponse) -> SipRequest ! GbError {
+		if resp.statusCode != 200u16 {
+			return .Err(GbError.New(.InvalidState, "gbserver: expected 200 OK for INVITE"))
+		}
+		let callId = resp.CallId()
+		var dlg = match self.dialogs.Get(callId) {
+			.Some(d) => d
+			.None => return .Err(GbError.New(.NotFound, "gbserver: unknown dialog Call-ID: " + callId))
+		}
+		let dev = match self.devices.Get(dlg.deviceId) {
+			.Some(d) => d
+			.None => return .Err(GbError.New(.NotFound, "gbserver: device not registered"))
+		}
+		if resp.body.Len() > 0 {
+			let parsedSdp = try ParseGbSdp(resp.body)
+			dlg.answerSdp = .Some(parsedSdp)
+		}
+		let toHdr = match resp.Header("To") {
+			.Some(t) => t
+			.None => "<sip:" + dlg.channelId + "@" + self.config.domain + ">"
+		}
+		match ExtractHeaderParam(toHdr, "tag") {
+			.Some(tt) => {
+				dlg.toTag = tt
+			}
+			.None => {}
+		}
+		dlg.state = .Established
+		self.dialogs.Set(callId, dlg)
+
+		let uri = "sip:" + dlg.channelId + "@" + dev.remoteAddr
+		var ack = SipRequest.New(.Ack, uri)
+		ack.AddHeader("Via", "SIP/2.0/TCP " + self.config.host + ":" + self.config.port.ToString() +
+			";rport;branch=z9hG4bK-ack-" + dlg.cseq.ToString())
+		ack.AddHeader("From", "<sip:" + self.config.serverId + "@" + self.config.domain + ">;tag=" + dlg.fromTag)
+		ack.AddHeader("To", toHdr)
+		ack.AddHeader("Call-ID", callId)
+		ack.AddHeader("CSeq", dlg.cseq.ToString() + " ACK")
+		ack.AddHeader("Max-Forwards", "70")
+		.Ok(ack)
+	}
+
+	/// Builds an outbound `BYE` request to tear down an established media dialog.
+	pub fun BuildByeRequest(var self, callId: String) -> SipRequest ! GbError {
+		var dlg = match self.dialogs.Get(callId) {
+			.Some(d) => d
+			.None => return .Err(GbError.New(.NotFound, "gbserver: unknown dialog Call-ID: " + callId))
+		}
+		let dev = match self.devices.Get(dlg.deviceId) {
+			.Some(d) => d
+			.None => return .Err(GbError.New(.NotFound, "gbserver: device not registered"))
+		}
+		let seq = self.NextSeq()
+		dlg.state = .Terminated
+		self.dialogs.Set(callId, dlg)
+
+		let toVal = if dlg.toTag.Len() > 0 {
+			"<sip:" + dlg.channelId + "@" + self.config.domain + ">;tag=" + dlg.toTag
+		} else {
+			"<sip:" + dlg.channelId + "@" + self.config.domain + ">"
+		}
+		let uri = "sip:" + dlg.channelId + "@" + dev.remoteAddr
+		var bye = SipRequest.New(.Bye, uri)
+		bye.AddHeader("Via", "SIP/2.0/TCP " + self.config.host + ":" + self.config.port.ToString() +
+			";rport;branch=z9hG4bK-bye-" + seq.ToString())
+		bye.AddHeader("From", "<sip:" + self.config.serverId + "@" + self.config.domain + ">;tag=" + dlg.fromTag)
+		bye.AddHeader("To", toVal)
+		bye.AddHeader("Call-ID", callId)
+		bye.AddHeader("CSeq", seq.ToString() + " BYE")
+		bye.AddHeader("Max-Forwards", "70")
+		.Ok(bye)
+	}
+}

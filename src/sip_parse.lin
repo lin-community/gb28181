@@ -1,0 +1,325 @@
+//! Streaming RFC 3261 / GB/T 28181 SIP frame parser with strict CRLF framing, compact header
+//! expansion, duplicate `Content-Length` smuggling defense, and configurable resource caps.
+
+/// Validates RFC 3261 header name token bytes in `buf[start..end]`.
+@Inline
+fun ValidateHeaderNameSlice(buf: Slice[U8], start: I64, end: I64) -> Unit ! GbError {
+	if end <= start {
+		return .Err(GbError.New(.InvalidSip, "sip: empty header name"))
+	}
+	var i = start
+	for i < end {
+		let b = buf[i]
+		// RFC 3261 token characters: visible ASCII excluding separators/whitespace/CRLF
+		if b <= 0x20u8 || b >= 0x7Fu8 || b == b':' {
+			return .Err(GbError.New(.HeaderInjection, "sip: invalid character in header name"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Finds the offset of `\r\n\r\n` within `buf[0..min(buf.Len(), maxHeaderBytes)]`.
+@Inline
+@NoGC
+fun FindSipHeaderTerminator(buf: Slice[U8], maxHeaderBytes: I64) -> I64 {
+	let n = buf.Len()
+	let limit = if n < maxHeaderBytes {
+		n
+	} else {
+		maxHeaderBytes
+	}
+	let last = limit - 3
+	var i: I64 = 0
+	for i < last {
+		if buf[i] == 0x0Du8 && buf[i + 1] == 0x0Au8 && buf[i + 2] == 0x0Du8 && buf[i + 3] == 0x0Au8 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+/// Canonicalizes compact RFC 3261 single-letter header names used by some GB/T 28181 devices.
+@Inline
+fun ExpandCompactHeaderByte(b: U8) -> ?String {
+	if b == b'v' || b == b'V' {
+		return .Some("Via")
+	}
+	if b == b'f' || b == b'F' {
+		return .Some("From")
+	}
+	if b == b't' || b == b'T' {
+		return .Some("To")
+	}
+	if b == b'i' || b == b'I' {
+		return .Some("Call-ID")
+	}
+	if b == b'm' || b == b'M' {
+		return .Some("Contact")
+	}
+	if b == b'c' || b == b'C' {
+		return .Some("Content-Type")
+	}
+	if b == b'l' || b == b'L' {
+		return .Some("Content-Length")
+	}
+	.None
+}
+
+/// Streaming SIP frame parser for TCP or datagram buffers.
+///
+/// - `.Ok(.Incomplete)`: wait for more bytes.
+/// - `.Ok(.Complete(msg, consumed))`: complete SIP message decoded consuming `consumed` bytes.
+/// - `.Err(GbError)`: framing, injection, or resource limit violation.
+pub fun TryParseSipFrame(buf: Slice[U8], limits: SipLimits) -> SipFrameResult ! GbError {
+	try limits.Validate()
+	let n = buf.Len()
+	if n == 0 {
+		return .Ok(.Incomplete)
+	}
+	let hdrEnd = FindSipHeaderTerminator(buf, limits.maxHeaderBytes)
+	if hdrEnd < 0 {
+		if n >= limits.maxHeaderBytes {
+			return .Err(GbError.New(.LimitExceeded, "sip: header section exceeds maxHeaderBytes without CRLFCRLF"))
+		}
+		// Reject NUL or bare LF early in partial buffers
+		var k: I64 = 0
+		for k < n {
+			if buf[k] == 0x00u8 {
+				return .Err(GbError.New(.HeaderInjection, "sip: NUL byte in header"))
+			}
+			if buf[k] == 0x0Au8 && (k == 0 || buf[k - 1] != 0x0Du8) {
+				return .Err(GbError.New(.HeaderInjection, "sip: bare LF in header"))
+			}
+			k += 1
+		}
+		return .Ok(.Incomplete)
+	}
+	let headerTotal = hdrEnd + 4
+	if headerTotal > limits.maxHeaderBytes {
+		return .Err(GbError.New(.LimitExceeded, "sip: header section exceeds maxHeaderBytes"))
+	}
+
+	// Parse start-line (strict CRLF, no bare CR/LF/NUL)
+	var lineEnd: I64 = 0
+	for lineEnd < hdrEnd && buf[lineEnd] != 0x0Du8 {
+		if buf[lineEnd] == 0x0Au8 || buf[lineEnd] == 0x00u8 {
+			return .Err(GbError.New(.HeaderInjection, "sip: bare LF or NUL in start line"))
+		}
+		lineEnd += 1
+	}
+	if lineEnd + 1 >= headerTotal || buf[lineEnd + 1] != 0x0Au8 {
+		return .Err(GbError.New(.HeaderInjection, "sip: bare CR in start line"))
+	}
+
+	// Single copy of the header section so all parsed header names, values, URI, and reason share zero-copy slices.
+	let hdrStr = String.FromBytes(buf[0..hdrEnd])
+
+	var isResponse = false
+	var reqMethod = SipMethod.Register
+	var reqUri = ""
+	var respCode: U16 = 200u16
+	var respReason = ""
+
+	if lineEnd >= 8 && buf[0] == b'S' && buf[1] == b'I' && buf[2] == b'P' && buf[3] == b'/' &&
+			buf[4] == b'2' && buf[5] == b'.' && buf[6] == b'0' && buf[7] == b' ' {
+		isResponse = true
+		let restLen = lineEnd - 8
+		if restLen < 3 {
+			return .Err(GbError.New(.InvalidSip, "sip: truncated status code"))
+		}
+		let codeU64 = match ParseU64SliceStrict(buf, 8, 11) {
+			.Some(v) => v
+			.None => return .Err(GbError.New(.InvalidSip, "sip: non-numeric status code"))
+		}
+		if codeU64 < 100u64 || codeU64 > 699u64 {
+			return .Err(GbError.New(.InvalidSip, "sip: status code out of range 100..699"))
+		}
+		respCode = codeU64 as U16
+		if restLen == 3 {
+			respReason = ""
+		} else if buf[11] == b' ' {
+			respReason = hdrStr.Slice(12, lineEnd)
+		} else {
+			return .Err(GbError.New(.InvalidSip, "sip: missing space after status code"))
+		}
+	} else {
+		var p: I64 = 0
+		for p < lineEnd && (buf[p] == b' ' || buf[p] == b'\t') {
+			p += 1
+		}
+		let mStart = p
+		for p < lineEnd && buf[p] != b' ' && buf[p] != b'\t' {
+			p += 1
+		}
+		let mEnd = p
+		for p < lineEnd && (buf[p] == b' ' || buf[p] == b'\t') {
+			p += 1
+		}
+		let uStart = p
+		for p < lineEnd && buf[p] != b' ' && buf[p] != b'\t' {
+			p += 1
+		}
+		let uEnd = p
+		for p < lineEnd && (buf[p] == b' ' || buf[p] == b'\t') {
+			p += 1
+		}
+		let vStart = p
+		for p < lineEnd && buf[p] != b' ' && buf[p] != b'\t' {
+			p += 1
+		}
+		let vEnd = p
+		for p < lineEnd && (buf[p] == b' ' || buf[p] == b'\t') {
+			p += 1
+		}
+		if mStart == mEnd || uStart == uEnd || vEnd - vStart != 7 || p != lineEnd ||
+				buf[vStart] != b'S' || buf[vStart + 1] != b'I' || buf[vStart + 2] != b'P' ||
+				buf[vStart + 3] != b'/' || buf[vStart + 4] != b'2' || buf[vStart + 5] != b'.' ||
+				buf[vStart + 6] != b'0' {
+			return .Err(GbError.New(.InvalidSip, "sip: malformed SIP/2.0 request line"))
+		}
+		reqMethod = try ParseSipMethod(hdrStr.Slice(mStart, mEnd))
+		reqUri = hdrStr.Slice(uStart, uEnd)
+	}
+
+	// Parse header lines strictly using zero-copy slices into `hdrStr`
+	let headers = List[SipHeader].WithCapacity(12)
+	var contentLen: I64 = 0
+	var seenContentLen = false
+	var off = lineEnd + 2
+	for off < hdrEnd {
+		var end = off
+		var colon: I64 = -1
+		for end < hdrEnd {
+			let b = buf[end]
+			if b == 0x0Du8 {
+				break
+			}
+			if b == 0x0Au8 || b == 0x00u8 {
+				return .Err(GbError.New(.HeaderInjection, "sip: bare LF or NUL in header line"))
+			}
+			if colon < 0 && b == b':' {
+				colon = end
+			}
+			end += 1
+		}
+		if end + 1 >= headerTotal || buf[end + 1] != 0x0Au8 {
+			return .Err(GbError.New(.HeaderInjection, "sip: bare CR in header line"))
+		}
+		if headers.Len() >= limits.maxHeaders {
+			return .Err(GbError.New(.LimitExceeded, "sip: header count exceeds maxHeaders"))
+		}
+		if colon <= off {
+			return .Err(GbError.New(.InvalidSip, "sip: malformed header missing colon"))
+		}
+		var nStart = off
+		for nStart < colon && (buf[nStart] == b' ' || buf[nStart] == b'\t') {
+			nStart += 1
+		}
+		var nEnd = colon
+		for nEnd > nStart && (buf[nEnd - 1] == b' ' || buf[nEnd - 1] == b'\t') {
+			nEnd -= 1
+		}
+		try ValidateHeaderNameSlice(buf, nStart, nEnd)
+		let name = if nEnd - nStart == 1 {
+			match ExpandCompactHeaderByte(buf[nStart]) {
+				.Some(expanded) => expanded
+				.None => hdrStr.Slice(nStart, nEnd)
+			}
+		} else {
+			hdrStr.Slice(nStart, nEnd)
+		}
+		var vStart = colon + 1
+		for vStart < end && (buf[vStart] == b' ' || buf[vStart] == b'\t') {
+			vStart += 1
+		}
+		var vEnd = end
+		for vEnd > vStart && (buf[vEnd - 1] == b' ' || buf[vEnd - 1] == b'\t') {
+			vEnd -= 1
+		}
+		let val = hdrStr.Slice(vStart, vEnd)
+		if name.Len() == 14 && EqIgnoreCase(name, "Content-Length") {
+			let parsedCl = match ParseU64SliceStrict(buf, vStart, vEnd) {
+				.Some(v) => v
+				.None => return .Err(GbError.New(.InvalidSip, "sip: invalid Content-Length value"))
+			}
+			if parsedCl > limits.maxBodyBytes as U64 {
+				return .Err(GbError.New(.LimitExceeded, "sip: Content-Length exceeds maxBodyBytes"))
+			}
+			let clI64 = parsedCl as I64
+			if seenContentLen && clI64 != contentLen {
+				return .Err(GbError.New(.HeaderInjection, "sip: conflicting duplicate Content-Length headers"))
+			}
+			contentLen = clI64
+			seenContentLen = true
+		}
+		headers.Push(SipHeader{ name: name; value: val })
+		off = end + 2
+	}
+
+	if headerTotal > limits.maxMessageBytes - contentLen {
+		return .Err(GbError.New(.LimitExceeded, "sip: total SIP frame exceeds maxMessageBytes"))
+	}
+	let totalBytes = headerTotal + contentLen
+	if !HasBounds(n, headerTotal, contentLen) {
+		return .Ok(.Incomplete)
+	}
+	let body = if contentLen > 0 {
+		String.FromBytes(buf[headerTotal..totalBytes])
+	} else {
+		""
+	}
+
+	if isResponse {
+		return .Ok(.Complete(
+			.Response(SipResponse{
+				version: SIP_VERSION
+				statusCode: respCode
+				reason: respReason
+				headers: headers
+				body: body
+			}),
+			totalBytes,
+		))
+	}
+	.Ok(.Complete(
+		.Request(SipRequest{
+			method: reqMethod
+			uri: reqUri
+			version: SIP_VERSION
+			headers: headers
+			body: body
+		}),
+		totalBytes,
+	))
+}
+
+/// Parses a single complete SIP message (request or response) enforcing `limits`.
+pub fun ParseSipMessageWithLimits(buf: Slice[U8], limits: SipLimits) -> SipMessage ! GbError {
+	match try TryParseSipFrame(buf, limits) {
+		.Incomplete => .Err(GbError.New(.TruncatedPacket, "sip: incomplete SIP message"))
+		.Complete(msg, _) => .Ok(msg)
+	}
+}
+
+/// Parses a single complete SIP message using default limits.
+pub fun ParseSipMessage(buf: Slice[U8]) -> SipMessage ! GbError {
+	ParseSipMessageWithLimits(buf, SipLimits.Default())
+}
+
+/// Parses a complete SIP request using default limits.
+pub fun ParseSipRequest(buf: Slice[U8]) -> SipRequest ! GbError {
+	match try ParseSipMessage(buf) {
+		.Request(r) => .Ok(r)
+		.Response(_) => .Err(GbError.New(.InvalidSip, "sip: expected request, got response"))
+	}
+}
+
+/// Parses a complete SIP response using default limits.
+pub fun ParseSipResponse(buf: Slice[U8]) -> SipResponse ! GbError {
+	match try ParseSipMessage(buf) {
+		.Response(r) => .Ok(r)
+		.Request(_) => .Err(GbError.New(.InvalidSip, "sip: expected response, got request"))
+	}
+}

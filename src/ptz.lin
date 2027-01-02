@@ -1,0 +1,167 @@
+//! 8-byte GB/T 28181 Appendix A PTZ control command encoder & decoder.
+
+import bytes
+
+/// PTZ header sync byte (`0xA5`).
+pub const PTZ_SYNC_BYTE: U8 = 0xA5u8
+
+/// PTZ motion instruction bit flags (byte 3 of 8-byte GB/T 28181 PTZ command).
+pub const PTZ_CMD_STOP: U8 = 0x00u8
+pub const PTZ_CMD_RIGHT: U8 = 0x01u8
+pub const PTZ_CMD_LEFT: U8 = 0x02u8
+pub const PTZ_CMD_DOWN: U8 = 0x04u8
+pub const PTZ_CMD_UP: U8 = 0x08u8
+pub const PTZ_CMD_ZOOM_OUT: U8 = 0x10u8
+pub const PTZ_CMD_ZOOM_IN: U8 = 0x20u8
+
+/// PTZ FI (Focus/Iris) and Preset instruction codes.
+pub const PTZ_CMD_FOCUS_FAR: U8 = 0x41u8
+pub const PTZ_CMD_FOCUS_NEAR: U8 = 0x42u8
+pub const PTZ_CMD_IRIS_OUT: U8 = 0x44u8
+pub const PTZ_CMD_IRIS_IN: U8 = 0x48u8
+pub const PTZ_CMD_SET_PRESET: U8 = 0x81u8
+pub const PTZ_CMD_CALL_PRESET: U8 = 0x82u8
+pub const PTZ_CMD_DEL_PRESET: U8 = 0x83u8
+
+/// Parsed 8-byte GB/T 28181 Appendix A PTZ control command.
+pub struct PtzCommand {
+	/// 4-bit version nibble (default `0`).
+	pub version: U8 = 0u8
+	/// 12-bit device address (`0..4095`).
+	pub address: U16 = 1u16
+	/// Byte 3 instruction opcode / pan-tilt-zoom bitmask.
+	pub instruction: U8 = 0u8
+	/// Byte 4 data1 (pan speed `0..255` / focus speed / preset group).
+	pub data1: U8 = 0u8
+	/// Byte 5 data2 (tilt speed `0..255` / iris speed / preset index).
+	pub data2: U8 = 0u8
+	/// High 4 bits of byte 6 (zoom speed `0..15`).
+	pub zoomSpeed: U8 = 0u8
+}
+
+def PtzCommand: Eq {
+	pub fun Eq(self, other: PtzCommand) -> Bool {
+		self.version == other.version && self.address == other.address &&
+			self.instruction == other.instruction && self.data1 == other.data1 &&
+			self.data2 == other.data2 && self.zoomSpeed == other.zoomSpeed
+	}
+}
+
+def PtzCommand {
+	/// Creates a PTZ pan/tilt/zoom movement command.
+	pub fun Move(address: U16, instruction: U8, panSpeed: U8, tiltSpeed: U8, zoomSpeed: U8) -> PtzCommand {
+		PtzCommand{
+			version: 0u8
+			address: address
+			instruction: instruction
+			data1: panSpeed
+			data2: tiltSpeed
+			zoomSpeed: zoomSpeed
+		}
+	}
+
+	/// Creates a PTZ stop command.
+	pub fun Stop(address: U16) -> PtzCommand {
+		PtzCommand{
+			version: 0u8
+			address: address
+			instruction: PTZ_CMD_STOP
+			data1: 0u8
+			data2: 0u8
+			zoomSpeed: 0u8
+		}
+	}
+
+	/// Creates a preset command (`PTZ_CMD_SET_PRESET`, `PTZ_CMD_CALL_PRESET`, or `PTZ_CMD_DEL_PRESET`).
+	pub fun Preset(address: U16, presetOp: U8, presetNo: U8) -> PtzCommand {
+		PtzCommand{
+			version: 0u8
+			address: address
+			instruction: presetOp
+			data1: 0u8
+			data2: presetNo
+			zoomSpeed: 0u8
+		}
+	}
+
+	/// Encodes this PTZ command into its exact 8-byte wire format with byte-1 check nibble and byte-7 mod-256 checksum.
+	@Inline
+	pub fun EncodeBytes(self) -> Array[U8, 8] ! GbError {
+		if self.version > 0x0Fu8 {
+			return .Err(GbError.New(.InvalidPtz, "ptz: version must be 0..15"))
+		}
+		if self.address > 0x0FFFu16 {
+			return .Err(GbError.New(.InvalidPtz, "ptz: address must be 12-bit (0..4095)"))
+		}
+		if self.zoomSpeed > 0x0Fu8 {
+			return .Err(GbError.New(.InvalidPtz, "ptz: zoomSpeed must be 4-bit (0..15)"))
+		}
+		let b0 = PTZ_SYNC_BYTE
+		let checkNibble = ((b0 >> 4u8) + (b0 & 0x0Fu8) + (self.version & 0x0Fu8) & 0x0Fu8) as U8
+		let b1 = ((self.version & 0x0Fu8) << 4u8) | checkNibble
+		let b2 = (self.address & 0x00FFu16) as U8
+		let b3 = self.instruction
+		let b4 = self.data1
+		let b5 = self.data2
+		let b6 = ((self.zoomSpeed & 0x0Fu8) << 4u8) | (((self.address >> 8u16) & 0x000Fu16) as U8)
+		let sum: U32 = b0 as U32 + b1 as U32 + b2 as U32 + b3 as U32 + b4 as U32 + b5 as U32 + b6 as U32
+		let b7 = (sum & 0xFFu32) as U8
+		.Ok([b0, b1, b2, b3, b4, b5, b6, b7])
+	}
+
+	/// Encodes this PTZ command into its canonical 16-character uppercase hex string for `<PTZCmd>`.
+	pub fun EncodeHex(self) -> String ! GbError {
+		let raw = try self.EncodeBytes()
+		.Ok(bytes.HexEncodeUpperSlice(raw.AsSlice()))
+	}
+
+	/// Strictly decodes an 8-byte GB/T 28181 PTZ command, validating sync byte `0xA5`, check nibble, and byte-7 checksum.
+	@Inline
+	pub fun DecodeBytes(raw: Slice[U8]) -> PtzCommand ! GbError {
+		if raw.Len() != 8 {
+			return .Err(GbError.New(.InvalidPtz, "ptz: command must be exactly 8 bytes"))
+		}
+		let b0 = raw[0]
+		if b0 != PTZ_SYNC_BYTE {
+			return .Err(GbError.New(.InvalidPtz, "ptz: invalid sync byte (expected 0xA5)"))
+		}
+		let b1 = raw[1]
+		let version = (b1 >> 4u8) & 0x0Fu8
+		let gotCheckNibble = b1 & 0x0Fu8
+		let expCheckNibble = ((b0 >> 4u8) + (b0 & 0x0Fu8) + version & 0x0Fu8) as U8
+		if gotCheckNibble != expCheckNibble {
+			return .Err(GbError.New(.InvalidPtz, "ptz: header check nibble mismatch"))
+		}
+		let sum: U32 = raw[0] as U32 + raw[1] as U32 + raw[2] as U32 + raw[3] as U32 + raw[4] as U32 +
+			raw[5] as U32 + raw[6] as U32
+		let expChecksum = (sum & 0xFFu32) as U8
+		if raw[7] != expChecksum {
+			return .Err(GbError.New(.InvalidPtz, "ptz: byte-7 modulo-256 checksum mismatch"))
+		}
+		let addrLo = raw[2] as U16
+		let addrHi = (raw[6] & 0x0Fu8) as U16
+		let address = (addrHi << 8u16) | addrLo
+		let zoomSpeed = (raw[6] >> 4u8) & 0x0Fu8
+		.Ok(PtzCommand{
+			version: version
+			address: address
+			instruction: raw[3]
+			data1: raw[4]
+			data2: raw[5]
+			zoomSpeed: zoomSpeed
+		})
+	}
+
+	/// Strictly decodes a 16-character hexadecimal `<PTZCmd>` string.
+	pub fun DecodeHex(hexStr: String) -> PtzCommand ! GbError {
+		let trimmed = TrimAscii(hexStr)
+		if trimmed.Len() != 16 {
+			return .Err(GbError.New(.InvalidPtz, "ptz: hex command must be exactly 16 characters"))
+		}
+		let decoded = match bytes.HexDecode(trimmed) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(GbError.New(.InvalidPtz, "ptz: invalid hex: " + e.ToString()))
+		}
+		PtzCommand.DecodeBytes(decoded.AsSlice())
+	}
+}

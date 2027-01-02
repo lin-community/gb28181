@@ -1,19 +1,19 @@
 //! Pure-Lin GB/T 28181-2016/2022 & GB 35114 video surveillance signaling and media protocol library.
 //!
 //! Modules (flat `src/` layout):
-//! - `errors.lin`: structured `GbErrorKind` and `GbError`
-//! - `sip.lin`: strict Sans-IO RFC 3261 / GB/T 28181 SIP request & response codec with CRLF framing safety
-//! - `auth.lin`: RFC 2617/7616 HTTP Digest (`MD5`, `SHA-256`, GB/T 28181-2022 `SM3`), constant-time compare,
-//!   nonce expiry & strictly monotonic `nc` replay guard, plus GB 35114 SM2/SM3/SM4 credential hooks
-//! - `manscdp.lin`: strict MANSCDP XML (`Catalog`, `Keepalive`, `DeviceInfo`, `DeviceStatus`, `Alarm`,
-//!   `RecordInfo`, `DeviceControl`) built on `xml`, plus 8-byte GB/T 28181 PTZ command codec
+//! - `errors.lin`: structured `GbErrorKind`, `GbError`, and shared byte/string utilities
+//! - `sip.lin`, `sip_message.lin`, `sip_parse.lin`: strict Sans-IO RFC 3261 / GB/T 28181 SIP codec with CRLF framing safety
+//! - `auth.lin`, `auth_digest.lin`, `auth_nonce.lin`, `auth_gb35114.lin`: RFC 2617/7616 HTTP Digest (`MD5`,
+//!   `SHA-256`, `SM3`), constant-time compare, nonce expiry & monotonic `nc` replay guard, plus GB 35114 hooks
+//! - `ptz.lin`, `manscdp.lin`, `manscdp_encode.lin`, `manscdp_parse.lin`, `manscdp_parse_lists.lin`: strict
+//!   MANSCDP XML (`Catalog`, `Keepalive`, `DeviceInfo`, `DeviceStatus`, `Alarm`, `RecordInfo`, `DeviceControl`) & PTZ codec
 //! - `sdp.lin`: GB/T 28181 SDP builder & parser (`y=` SSRC, `f=` media format, UDP / TCP passive & active) on `rtsp`
-//! - `rtp_ps.lin`: RFC 4571 TCP framing and ISO/IEC 13818-1 MPEG-PS over RTP muxer & demuxer on `rtsp` + `bytes`
-//! - `state.lin`: Sans-IO GB/T 28181 platform server & device client state machines (registration, heartbeat, catalog, dialogs)
-//! - `transport.lin`: `@file:When(BuildTarget.HAS_NET)` `smart-socket` SIP/TCP & RTP/TCP adapter with `tls`/`tlcp` hooks
+//! - `rtp_ps.lin`, `ps_mux.lin`, `ps_demux.lin`: RFC 4571 TCP framing and ISO/IEC 13818-1 MPEG-PS over RTP muxer & demuxer
+//! - `state.lin`, `state_server.lin`, `state_server_ops.lin`, `state_client.lin`: Sans-IO platform server & device client state machines
+//! - `transport.lin`, `udp_batch.lin`: `@file:When(BuildTarget.HAS_NET)` `smart-socket` SIP/TCP, RTP/TCP, and UDP batch adapters
 
 /// Package version matching `lin.toml`.
-pub const VERSION: String = "0.1.2"
+pub const VERSION: String = "0.1.4"
 
 /// Standard SIP protocol version string.
 pub const SIP_VERSION: String = "SIP/2.0"

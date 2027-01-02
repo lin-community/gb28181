@@ -1,0 +1,171 @@
+//! Sans-IO GB/T 28181 device-side signaling helper (`GbDeviceClient`) for building compliant
+//! device `REGISTER`, Keepalive, Catalog response, and `INVITE` `200 OK` answers.
+
+/// Sans-IO GB/T 28181 device-side signaling helper (UAC/UAS) for building compliant device requests & answers.
+pub struct GbDeviceClient {
+	pub deviceId: String
+	pub serverId: String
+	pub domain: String
+	pub password: String
+	pub localHost: String
+	pub localPort: U16
+	pub serverHost: String
+	pub serverPort: U16
+	cseq: U32
+	ncCounter: U64
+}
+
+def GbDeviceClient {
+	/// Creates a Sans-IO device client helper.
+	pub fun New(
+		deviceId: String,
+		serverId: String,
+		domain: String,
+		password: String,
+		localHost: String,
+		localPort: U16,
+		serverHost: String,
+		serverPort: U16,
+	) -> GbDeviceClient {
+		GbDeviceClient{
+			deviceId: deviceId
+			serverId: serverId
+			domain: domain
+			password: password
+			localHost: localHost
+			localPort: localPort
+			serverHost: serverHost
+			serverPort: serverPort
+			cseq: 0u32
+			ncCounter: 0u64
+		}
+	}
+
+	fun NextCSeq(var self) -> U32 {
+		self.cseq = self.cseq + 1u32
+		self.cseq
+	}
+
+	/// Builds an initial unauthenticated `REGISTER` SIP request.
+	pub fun BuildRegister(var self, expiresSec: I64, callId: String) -> SipRequest {
+		let seq = self.NextCSeq()
+		let uri = "sip:" + self.serverId + "@" + self.domain
+		var req = SipRequest.New(.Register, uri)
+		req.AddHeader("Via", "SIP/2.0/TCP " + self.localHost + ":" + self.localPort.ToString() +
+			";rport;branch=z9hG4bK-reg-" + seq.ToString())
+		req.AddHeader("From", "<sip:" + self.deviceId + "@" + self.domain + ">;tag=dev-" + seq.ToString())
+		req.AddHeader("To", "<sip:" + self.deviceId + "@" + self.domain + ">")
+		req.AddHeader("Call-ID", callId)
+		req.AddHeader("CSeq", seq.ToString() + " REGISTER")
+		req.AddHeader("Contact", "<sip:" + self.deviceId + "@" + self.localHost + ":" + self.localPort.ToString() + ">")
+		req.AddHeader("Max-Forwards", "70")
+		req.AddHeader("Expires", expiresSec.ToString())
+		req
+	}
+
+	/// Builds an authenticated `REGISTER` answering a `401 Unauthorized` `WWW-Authenticate` challenge.
+	pub fun BuildRegisterWithAuth(
+		var self,
+		challengeResp: SipResponse,
+		expiresSec: I64,
+		callId: String,
+		cnonce: String,
+	) -> SipRequest ! GbError {
+		let wwwHdr = match challengeResp.Header("WWW-Authenticate") {
+			.Some(v) => v
+			.None => return .Err(GbError.New(.AuthFailed, "gbclient: 401 response missing WWW-Authenticate"))
+		}
+		let ch = try ParseDigestChallenge(wwwHdr)
+		self.ncCounter = self.ncCounter + 1u64
+		let uri = "sip:" + self.serverId + "@" + self.domain
+		let cred = try AnswerDigestChallenge(ch, self.deviceId, self.password, .Register, uri, self.ncCounter, cnonce)
+		let authVal = try FormatDigestCredentials(cred)
+		var req = self.BuildRegister(expiresSec, callId)
+		req.SetHeader("Authorization", authVal)
+		.Ok(req)
+	}
+
+	/// Builds a `MESSAGE` Keepalive heartbeat SIP request.
+	pub fun BuildKeepalive(var self, sn: U32) -> SipRequest ! GbError {
+		let body = try BuildKeepaliveXml(KeepaliveNotify{ sn: sn; deviceId: self.deviceId; status: "OK" })
+		let seq = self.NextCSeq()
+		let uri = "sip:" + self.serverId + "@" + self.serverHost + ":" + self.serverPort.ToString()
+		var req = SipRequest.New(.Message, uri)
+		req.AddHeader(
+			"Via",
+			"SIP/2.0/TCP " + self.localHost + ":" + self.localPort.ToString() +
+				";rport;branch=z9hG4bK-ka-" + seq.ToString(),
+		)
+		req.AddHeader("From", "<sip:" + self.deviceId + "@" + self.domain + ">;tag=dev-ka-" + seq.ToString())
+		req.AddHeader("To", "<sip:" + self.serverId + "@" + self.domain + ">")
+		req.AddHeader("Call-ID", "ka-" + self.deviceId + "-" + seq.ToString() + "@" + self.localHost)
+		req.AddHeader("CSeq", seq.ToString() + " MESSAGE")
+		req.AddHeader("Max-Forwards", "70")
+		req.AddHeader("Content-Type", CONTENT_TYPE_MANSCDP_XML)
+		req.body = body
+		.Ok(req)
+	}
+
+	/// Builds a `MESSAGE` Catalog response SIP request reporting `items`.
+	pub fun BuildCatalogResponse(var self, sn: U32, items: List[CatalogItem]) -> SipRequest ! GbError {
+		let body = try BuildCatalogResponseXml(CatalogResponse{
+			sn: sn
+			deviceId: self.deviceId
+			sumNum: items.Len()
+			items: items
+		})
+		let seq = self.NextCSeq()
+		let uri = "sip:" + self.serverId + "@" + self.serverHost + ":" + self.serverPort.ToString()
+		var req = SipRequest.New(.Message, uri)
+		req.AddHeader("Via", "SIP/2.0/TCP " + self.localHost + ":" + self.localPort.ToString() +
+			";rport;branch=z9hG4bK-catr-" + seq.ToString())
+		req.AddHeader("From", "<sip:" + self.deviceId + "@" + self.domain + ">;tag=dev-cat-" + seq.ToString())
+		req.AddHeader("To", "<sip:" + self.serverId + "@" + self.domain + ">")
+		req.AddHeader("Call-ID", "catr-" + self.deviceId + "-" + seq.ToString() + "@" + self.localHost)
+		req.AddHeader("CSeq", seq.ToString() + " MESSAGE")
+		req.AddHeader("Max-Forwards", "70")
+		req.AddHeader("Content-Type", CONTENT_TYPE_MANSCDP_XML)
+		req.body = body
+		.Ok(req)
+	}
+
+	/// Builds a `200 OK` SDP answer to an incoming `INVITE` request.
+	pub fun BuildInviteAnswer(self, inviteReq: SipRequest, mediaPort: U16) -> SipResponse ! GbError {
+		let offer = try ParseGbSdp(inviteReq.body)
+		let answerTransport = match offer.transport {
+			.Udp => GbMediaTransport.Udp
+			.TcpPassive => GbMediaTransport.TcpActive
+			.TcpActive => GbMediaTransport.TcpPassive
+		}
+		let answerSdp = GbSdp{
+			deviceId: self.deviceId
+			sessionType: offer.sessionType
+			ip: self.localHost
+			port: mediaPort
+			transport: answerTransport
+			direction: "sendonly"
+			payloadType: offer.payloadType
+			encoding: offer.encoding
+			clockRate: offer.clockRate
+			startTime: offer.startTime
+			endTime: offer.endTime
+			ssrc10: offer.ssrc10
+			formatDesc: offer.formatDesc
+			downloadSpeed: offer.downloadSpeed
+		}
+		let sdpText = try BuildGbSdp(answerSdp)
+		var resp = SipResponse.FromRequest(inviteReq, 200u16, "OK")
+		let toVal = match inviteReq.Header("To") {
+			.Some(t) => t + ";tag=dev-media-1"
+			.None => "<sip:" + self.deviceId + "@" + self.domain + ">;tag=dev-media-1"
+		}
+		resp.SetHeader("To", toVal)
+		resp.SetHeader(
+			"Contact",
+			"<sip:" + self.deviceId + "@" + self.localHost + ":" + self.localPort.ToString() + ">",
+		)
+		resp.SetHeader("Content-Type", CONTENT_TYPE_SDP)
+		resp.body = sdpText
+		.Ok(resp)
+	}
+}

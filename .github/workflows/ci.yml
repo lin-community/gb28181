@@ -56,10 +56,13 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed -v .
 
       - name: Run tests with race detector
         if: runner.os == 'Linux'
@@ -147,34 +150,27 @@ jobs:
           print("Pure-Lin boundary & SAFETY scan passed.")
           PY
 
-      - name: Source file size ratchet (<=600L + legacy non-regression)
+      - name: Non-test source file size limit (<=600L)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           python3 - <<'PY'
           import pathlib, sys
-          ALLOWLIST = {
-              "src/auth.lin": 902,
-              "src/gb28181_test.lin": 829,
-              "src/manscdp.lin": 1139,
-              "src/rtp_ps.lin": 944,
-              "src/sip.lin": 1006,
-              "src/state.lin": 729,
-          }
           bad = []
           for p in sorted(pathlib.Path(".").rglob("*.lin")):
               parts = p.relative_to(".").parts
               if ".lin" in parts or ".git" in parts:
                   continue
+              if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin") or p.name.endswith("_bench.lin"):
+                  continue
               rel = p.relative_to(".").as_posix()
               n = len(p.read_text(encoding="utf-8").splitlines())
-              limit = ALLOWLIST.get(rel, 600)
-              if n > limit:
-                  bad.append(f"{rel}: {n} > {limit}")
+              if n > 600:
+                  bad.append(f"{rel}: {n} > 600")
           if bad:
-              print("ERROR: .lin file line-limit regression:")
+              print("ERROR: non-test .lin file exceeds 600 lines:")
               for b in bad:
                   print(" ", b)
               sys.exit(1)
-          print("Line-limit ratchet passed (no new >600L files, no legacy growth).")
+          print("Line-limit check passed (all non-test .lin files <= 600L).")
           PY
